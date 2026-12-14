@@ -11,12 +11,13 @@
 ## Скриншоты
 
 <p align="center">
-  <img src="docs/screenshots/overview.png" alt="Обзор LunaPatcher и кнопка обновления" width="680" />
+  <img src="docs/screenshots/overview.png" alt="Обзор Antigravity в LunaPatcher v6.3.0" width="49%" />
+  <img src="docs/screenshots/codex.png" alt="Режим OpenAI Codex в LunaPatcher v6.3.0" width="49%" />
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/smart-dns.png" alt="Вкладка Smart DNS с живой проверкой серверов" width="49%" />
-  <img src="docs/screenshots/antigravity.png" alt="Выбор редакций Antigravity 2.0, IDE и CLI" width="49%" />
+  <img src="docs/screenshots/webai.png" alt="Вкладка Веб-ИИ (WARP MASQUE + PAC)" width="49%" />
+  <img src="docs/screenshots/smart-dns.png" alt="Вкладка Сеть / DNS (WARP | Smart DNS + свой прокси)" width="49%" />
 </p>
 
 ---
