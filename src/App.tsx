@@ -5,9 +5,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AntigravityLogo,
   BrandLogo,
+  CodexLogo,
   IconArrowRight,
   IconBell,
   IconCheck,
+  IconChevronRight,
   IconCopy,
   IconDownload,
   IconFolder,
@@ -37,10 +39,13 @@ import {
 import "./App.css";
 
 type Page = "overview" | "antigravity" | "webai" | "dns" | "patches" | "settings" | "logs";
-type EditionKey = "ag2" | "ide" | "cli";
+type AppMode = "antigravity" | "codex";
+type EditionKey = "ag2" | "ide" | "cli" | "codex_desktop" | "codex_cli" | "codex_ide";
 
 interface AppConfig {
   smart_dns_enabled: boolean;
+  ag_transport: "warp" | "smart_dns";
+  custom_proxy_url: string | null;
   web_ai_enabled: boolean;
   best_doh_url: string | null;
   best_doh_bootstrap_ip: string | null;
@@ -60,6 +65,12 @@ interface AppConfig {
   launch_ag2: boolean;
   launch_ide: boolean;
   launch_cli: boolean;
+  codex_desktop_path: string | null;
+  codex_cli_path: string | null;
+  codex_ide_path: string | null;
+  launch_codex_desktop: boolean;
+  launch_codex_cli: boolean;
+  launch_codex_ide: boolean;
 }
 
 interface HealthReport {
@@ -123,6 +134,7 @@ interface UiState {
   patch_status: string;
   network_mode: string;
   web_proxy_mode: string | null;
+  ag_proxy_port: number | null;
   active_dns: string | null;
   last_dns_error: string | null;
   last_auto_heal: string | null;
@@ -133,6 +145,16 @@ interface UiState {
   ag2_path_valid: boolean;
   ide_path_valid: boolean;
   cli_path_valid: boolean;
+  codex_running: boolean;
+  codex_last_response_at: string | null;
+  codex_last_response_ms: number | null;
+  codex_proxy_port: number | null;
+  detected_codex_desktop_path: string | null;
+  detected_codex_cli_path: string | null;
+  detected_codex_ide_path: string | null;
+  codex_desktop_path_valid: boolean;
+  codex_cli_path_valid: boolean;
+  codex_ide_path_valid: boolean;
   health: HealthReport;
   dns_results: DnsProbeItem[];
   logs: string[];
@@ -153,6 +175,8 @@ const NAV_ITEMS: { id: Page; label: string; Icon: typeof IconHome }[] = [
 
 const emptyConfig: AppConfig = {
   smart_dns_enabled: true,
+  ag_transport: "warp",
+  custom_proxy_url: null,
   web_ai_enabled: true,
   best_doh_url: null,
   best_doh_bootstrap_ip: null,
@@ -171,6 +195,12 @@ const emptyConfig: AppConfig = {
   launch_ag2: false,
   launch_ide: false,
   launch_cli: false,
+  codex_desktop_path: null,
+  codex_cli_path: null,
+  codex_ide_path: null,
+  launch_codex_desktop: false,
+  launch_codex_cli: false,
+  launch_codex_ide: false,
 };
 
 const emptyHealth: HealthReport = {
@@ -242,8 +272,41 @@ function Toggle({ checked, onChange }: { checked: boolean; onChange: (next: bool
 
 function App() {
   const [page, setPage] = useState<Page>("overview");
+  const [mode, setMode] = useState<AppMode>(() => {
+    try {
+      return localStorage.getItem("lunapatcher_mode") === "codex" ? "codex" : "antigravity";
+    } catch {
+      return "antigravity";
+    }
+  });
+  const switchMode = (next: AppMode) => {
+    setMode(next);
+    try {
+      localStorage.setItem("lunapatcher_mode", next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+  const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("lunapatcher_sidebar_expanded") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebar = () => {
+    setSidebarExpanded((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("lunapatcher_sidebar_expanded", next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
   const [state, setState] = useState<UiState>({
-    app_version: "6.2.0",
+    app_version: "6.3.0",
     update_available: null,
     updating_app: false,
     running_task: false,
@@ -255,6 +318,7 @@ function App() {
     patch_status: "Не проверено",
     network_mode: "Ожидание",
     web_proxy_mode: null,
+    ag_proxy_port: null,
     active_dns: null,
     last_dns_error: null,
     last_auto_heal: null,
@@ -265,6 +329,16 @@ function App() {
     ag2_path_valid: false,
     ide_path_valid: false,
     cli_path_valid: false,
+    codex_running: false,
+    codex_last_response_at: null,
+    codex_last_response_ms: null,
+    codex_proxy_port: null,
+    detected_codex_desktop_path: null,
+    detected_codex_cli_path: null,
+    detected_codex_ide_path: null,
+    codex_desktop_path_valid: false,
+    codex_cli_path_valid: false,
+    codex_ide_path_valid: false,
     health: emptyHealth,
     dns_results: [],
     logs: ["Подключение к ядру LunaPatcher..."],
@@ -272,10 +346,17 @@ function App() {
   });
 
   const [dnsInput, setDnsInput] = useState("");
+  const [proxyDraft, setProxyDraft] = useState("");
+  const [proxyError, setProxyError] = useState<string | null>(null);
+  const proxyFocusedRef = useRef(false);
+  const lastSyncedProxyRef = useRef("");
   const [pathDrafts, setPathDrafts] = useState<Record<EditionKey, string>>({
     ag2: "",
     ide: "",
     cli: "",
+    codex_desktop: "",
+    codex_cli: "",
+    codex_ide: "",
   });
   const [dnsError, setDnsError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -294,7 +375,14 @@ function App() {
   const configQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingSavesRef = useRef<number>(0);
   const focusedPathRef = useRef<EditionKey | null>(null);
-  const lastSyncedPathsRef = useRef<Record<EditionKey, string>>({ ag2: "", ide: "", cli: "" });
+  const lastSyncedPathsRef = useRef<Record<EditionKey, string>>({
+    ag2: "",
+    ide: "",
+    cli: "",
+    codex_desktop: "",
+    codex_cli: "",
+    codex_ide: "",
+  });
   const webAiProbeGenRef = useRef<number>(0);
 
   const errorTimerRef = useRef<number | null>(null);
@@ -314,16 +402,25 @@ function App() {
 
     setState({ ...next, config: effectiveConfig });
 
+    const nextProxy = effectiveConfig.custom_proxy_url ?? "";
+    if (!proxyFocusedRef.current && nextProxy !== lastSyncedProxyRef.current) {
+      lastSyncedProxyRef.current = nextProxy;
+      setProxyDraft(nextProxy);
+    }
+
     // Only sync path drafts when the field isn't actively focused AND backend value actually changed.
     const nextPaths: Record<EditionKey, string> = {
       ag2: effectiveConfig.ag2_path ?? "",
       ide: effectiveConfig.ide_path ?? "",
       cli: effectiveConfig.cli_path ?? "",
+      codex_desktop: effectiveConfig.codex_desktop_path ?? "",
+      codex_cli: effectiveConfig.codex_cli_path ?? "",
+      codex_ide: effectiveConfig.codex_ide_path ?? "",
     };
     setPathDrafts((prev) => {
       let changed = false;
       const out = { ...prev };
-      (["ag2", "ide", "cli"] as EditionKey[]).forEach((k) => {
+      (["ag2", "ide", "cli", "codex_desktop", "codex_cli", "codex_ide"] as EditionKey[]).forEach((k) => {
         if (focusedPathRef.current !== k && nextPaths[k] !== lastSyncedPathsRef.current[k]) {
           out[k] = nextPaths[k];
           lastSyncedPathsRef.current[k] = nextPaths[k];
@@ -359,6 +456,9 @@ function App() {
             ag2: s.config.ag2_path ?? "",
             ide: s.config.ide_path ?? "",
             cli: s.config.cli_path ?? "",
+            codex_desktop: s.config.codex_desktop_path ?? "",
+            codex_cli: s.config.codex_cli_path ?? "",
+            codex_ide: s.config.codex_ide_path ?? "",
           };
           setPathDrafts({ ...lastSyncedPathsRef.current });
           syncState(s, true);
@@ -411,12 +511,26 @@ function App() {
 
   const hasLaunchTarget =
     state.config.launch_ag2 || state.config.launch_ide || state.config.launch_cli;
+  const hasCodexLaunchTarget =
+    state.config.launch_codex_desktop || state.config.launch_codex_cli || state.config.launch_codex_ide;
 
   const launch = async () => {
     if (state.running_task || launchPending || !hasLaunchTarget || !isTauriEnv()) return;
     setLaunchPending(true);
     try {
       await invoke("launch_antigravity");
+    } catch (e) {
+      showError(e);
+    } finally {
+      setLaunchPending(false);
+    }
+  };
+
+  const launchCodex = async () => {
+    if (state.running_task || launchPending || !hasCodexLaunchTarget || !isTauriEnv()) return;
+    setLaunchPending(true);
+    try {
+      await invoke("launch_codex");
     } catch (e) {
       showError(e);
     } finally {
@@ -522,6 +636,15 @@ function App() {
     }
   };
 
+  const pathKeyToConfigField: Record<EditionKey, keyof AppConfig> = {
+    ag2: "ag2_path",
+    ide: "ide_path",
+    cli: "cli_path",
+    codex_desktop: "codex_desktop_path",
+    codex_cli: "codex_cli_path",
+    codex_ide: "codex_ide_path",
+  };
+
   const pickPath = async (target: EditionKey) => {
     if (!isTauriEnv()) return;
     try {
@@ -529,9 +652,7 @@ function App() {
       if (picked) {
         lastSyncedPathsRef.current[target] = picked;
         setPathDrafts((prev) => ({ ...prev, [target]: picked }));
-        if (target === "ag2") patchConfig({ ag2_path: picked });
-        else if (target === "ide") patchConfig({ ide_path: picked });
-        else patchConfig({ cli_path: picked });
+        patchConfig({ [pathKeyToConfigField[target]]: picked } as Partial<AppConfig>);
       }
     } catch (e) {
       showError(e);
@@ -541,26 +662,37 @@ function App() {
   const commitPathDraft = (target: EditionKey) => {
     const raw = pathDrafts[target].trim();
     const nextVal = raw.length > 0 ? raw : null;
-    const prevVal =
-      target === "ag2"
-        ? configRef.current.ag2_path
-        : target === "ide"
-        ? configRef.current.ide_path
-        : configRef.current.cli_path;
+    const field = pathKeyToConfigField[target];
+    const prevVal = configRef.current[field] as string | null;
     lastSyncedPathsRef.current[target] = nextVal ?? "";
     if (nextVal !== prevVal) {
-      if (target === "ag2") patchConfig({ ag2_path: nextVal });
-      else if (target === "ide") patchConfig({ ide_path: nextVal });
-      else patchConfig({ cli_path: nextVal });
+      patchConfig({ [field]: nextVal } as Partial<AppConfig>);
     }
   };
 
   const clearPathDraft = (target: EditionKey) => {
     lastSyncedPathsRef.current[target] = "";
     setPathDrafts((prev) => ({ ...prev, [target]: "" }));
-    if (target === "ag2") patchConfig({ ag2_path: null });
-    else if (target === "ide") patchConfig({ ide_path: null });
-    else patchConfig({ cli_path: null });
+    patchConfig({ [pathKeyToConfigField[target]]: null } as Partial<AppConfig>);
+  };
+
+  const saveCustomProxy = () => {
+    setProxyError(null);
+    const trimmed = proxyDraft.trim();
+    if (trimmed && !/^(socks5h?|http):\/\/.+:\d+$/i.test(trimmed)) {
+      setProxyError("Формат: socks5://host:port или http://user:pass@host:port");
+      return;
+    }
+    const nextVal = trimmed.length > 0 ? trimmed : null;
+    lastSyncedProxyRef.current = nextVal ?? "";
+    patchConfig({ custom_proxy_url: nextVal });
+  };
+
+  const clearCustomProxy = () => {
+    setProxyError(null);
+    lastSyncedProxyRef.current = "";
+    setProxyDraft("");
+    patchConfig({ custom_proxy_url: null });
   };
 
   const addDns = async () => {
@@ -735,11 +867,50 @@ function App() {
     ? "Успешно · Работает"
     : "Не запущен";
 
+  const isCodex = mode === "codex";
+
   const selectedNames: string[] = [];
   if (state.config.launch_ag2) selectedNames.push("2.0");
   if (state.config.launch_ide) selectedNames.push("IDE");
   if (state.config.launch_cli) selectedNames.push("CLI");
   const launchTargetLabel = selectedNames.length > 0 ? selectedNames.join(" + ") : "Не выбран";
+
+  const selectedCodexNames: string[] = [];
+  if (state.config.launch_codex_desktop) selectedCodexNames.push("Desktop");
+  if (state.config.launch_codex_cli) selectedCodexNames.push("CLI");
+  if (state.config.launch_codex_ide) selectedCodexNames.push("IDE");
+  const codexTargetLabel =
+    selectedCodexNames.length > 0 ? selectedCodexNames.join(" + ") : "Не выбран";
+
+  const codexNetReady = vpnClean || Boolean(state.codex_proxy_port) || Boolean(state.web_proxy_mode);
+  const codexTone = busyNow
+    ? "warn"
+    : !hasCodexLaunchTarget
+    ? "warn"
+    : vpnActive && hasNetError
+    ? "err"
+    : state.codex_running
+    ? "ok"
+    : "muted";
+
+  const codexOverallText = busyNow
+    ? state.task_label
+    : !hasCodexLaunchTarget
+    ? "Не выбран клиент Codex"
+    : vpnActive && hasNetError
+    ? "Утечка VPN (RU/BY)"
+    : state.codex_running
+    ? "Успешно · Работает"
+    : "Не запущен";
+
+  const codexResponseText = state.codex_last_response_at
+    ? `${state.codex_last_response_at} (${state.codex_last_response_ms ?? 0} мс)`
+    : codexNetReady
+    ? "Готов к проверке"
+    : "Нет ответа";
+
+  const sideDotTone = isCodex ? codexTone : overallTone;
+  const sideActiveNow = isCodex ? state.codex_running : state.ag_running;
 
   const aiResponseText = state.last_response_at
     ? `${state.last_response_at} (${state.last_response_ms ?? 0} мс)`
@@ -793,12 +964,125 @@ function App() {
     },
   ];
 
+  const codexEditions: typeof editions = [
+    {
+      key: "codex_desktop",
+      title: "Codex Desktop",
+      tag: "OpenAI App",
+      checked: state.config.launch_codex_desktop,
+      valid: state.codex_desktop_path_valid,
+      detected: state.detected_codex_desktop_path,
+      custom: state.config.codex_desktop_path,
+      placeholder: state.detected_codex_desktop_path ?? "Автопоиск Codex.exe",
+      toggle: () => patchConfig((c) => ({ launch_codex_desktop: !c.launch_codex_desktop })),
+    },
+    {
+      key: "codex_cli",
+      title: "Codex CLI",
+      tag: "codex",
+      checked: state.config.launch_codex_cli,
+      valid: state.codex_cli_path_valid,
+      detected: state.detected_codex_cli_path,
+      custom: state.config.codex_cli_path,
+      placeholder: state.detected_codex_cli_path ?? "Автопоиск codex.exe / codex.cmd",
+      toggle: () => patchConfig((c) => ({ launch_codex_cli: !c.launch_codex_cli })),
+    },
+    {
+      key: "codex_ide",
+      title: "Codex IDE",
+      tag: "VS Code / Cursor",
+      checked: state.config.launch_codex_ide,
+      valid: state.codex_ide_path_valid,
+      detected: state.detected_codex_ide_path,
+      custom: state.config.codex_ide_path,
+      placeholder: state.detected_codex_ide_path ?? "Автопоиск Code.exe / Cursor.exe",
+      toggle: () => patchConfig((c) => ({ launch_codex_ide: !c.launch_codex_ide })),
+    },
+  ];
+
+  const renderEditionCard = (ed: (typeof editions)[number]) => {
+    const draft = pathDrafts[ed.key];
+    const showClear = draft.trim().length > 0 || Boolean(ed.custom);
+    return (
+      <div className={`editionCard ${ed.checked ? "selected" : ""}`} key={ed.key}>
+        <div className="editionTop" onClick={ed.toggle}>
+          <div className="editionMeta">
+            <span className="editionTitle">{ed.title}</span>
+            <span className="editionTag">{ed.tag}</span>
+          </div>
+          <div className="editionRight">
+            <span
+              className={`pathBadge ${ed.valid ? "ok" : ed.checked ? "err" : "muted"}`}
+              title={ed.detected ?? "Не найдено автоматически"}
+            >
+              {ed.valid ? "Найден" : "Не найден"}
+            </span>
+            <Toggle checked={ed.checked} onChange={ed.toggle} />
+          </div>
+        </div>
+        <div className="pathRow">
+          <input
+            className="input pathInput"
+            placeholder={ed.placeholder}
+            value={draft}
+            onFocus={() => {
+              focusedPathRef.current = ed.key;
+            }}
+            onChange={(e) => {
+              const val = e.target.value;
+              setPathDrafts((prev) => ({ ...prev, [ed.key]: val }));
+            }}
+            onBlur={() => {
+              focusedPathRef.current = null;
+              commitPathDraft(ed.key);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                (e.target as HTMLInputElement).blur();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btnSecondary pathPickBtn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => pickPath(ed.key)}
+            title={`Выбрать файл ${ed.title}`}
+          >
+            <IconFolder size={12} />
+            <span>Обзор</span>
+          </button>
+          {showClear && (
+            <button
+              type="button"
+              className="iconBtn danger"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => clearPathDraft(ed.key)}
+              title="Сбросить на автопоиск"
+            >
+              <IconX size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
-    <div className="shell">
+    <div className={`shell ${isCodex ? "mode-codex" : ""}`}>
       {/* Slim Pure-Black Titlebar */}
       <header className="titlebar">
-        <div className="titleDrag" data-tauri-drag-region>
-          <span className="titleBrand" data-tauri-drag-region>
+        <div
+          className="titleDrag"
+          data-tauri-drag-region
+          onMouseDown={(e) => {
+            if (e.button === 0 && e.detail === 1 && isTauriEnv()) {
+              e.preventDefault();
+              getCurrentWindow().startDragging().catch(() => {});
+            }
+          }}
+        >
+          <span className="titleBrand">
             <BrandLogo size={14} />
             <span>LunaPatcher</span>
           </span>
@@ -820,22 +1104,58 @@ function App() {
       </header>
 
       <div className="body">
-        {/* Minimalist Left Sidebar */}
-        <aside className="sidebar">
+        {/* Compact Icon-Only Left Sidebar (expands via hover rail button) */}
+        <aside className={`sidebar ${sidebarExpanded ? "expanded" : ""}`}>
+          <div className="sideToggleZone">
+            <button
+              type="button"
+              className="sideToggleBtn"
+              onClick={toggleSidebar}
+              aria-label={sidebarExpanded ? "Свернуть панель" : "Раскрыть панель"}
+              title={sidebarExpanded ? "Свернуть панель" : "Раскрыть панель"}
+            >
+              <IconChevronRight size={12} />
+            </button>
+          </div>
+
           <nav className="navList">
             <div className="navIndicator" style={{ transform: `translateY(${Math.max(0, activeNavIdx) * 34}px)` }} />
             {NAV_ITEMS.map(({ id, label, Icon }) => {
               const active = page === id;
+              const isClientTab = id === "antigravity";
+              const clientNeedsTarget = isCodex ? !hasCodexLaunchTarget : !hasLaunchTarget;
+              const tooltipLabel = isClientTab ? (isCodex ? "Codex" : "Antigravity") : label;
               return (
                 <button
                   key={id}
                   type="button"
                   className={`navItem ${active ? "active" : ""}`}
                   onClick={() => setPage(id)}
+                  title={!sidebarExpanded ? tooltipLabel : undefined}
                 >
-                  <Icon size={14} />
-                  <span className="navLabel">{label}</span>
-                  {id === "antigravity" && !hasLaunchTarget && <span className="dot warn" title="Выберите редакцию Antigravity" />}
+                  {isClientTab ? (
+                    <span className={`navSwap ${isCodex ? "is-codex" : ""}`}>
+                      <span className="navSwapItem ag">
+                        <AntigravityLogo size={14} />
+                        <span className="navLabel">Antigravity</span>
+                      </span>
+                      <span className="navSwapItem codex">
+                        <CodexLogo size={14} />
+                        <span className="navLabel">Codex</span>
+                      </span>
+                    </span>
+                  ) : (
+                    <>
+                      <Icon size={14} />
+                      <span className="navLabel">{label}</span>
+                    </>
+                  )}
+                  {isClientTab && clientNeedsTarget && (
+                    <span
+                      className="dot warn"
+                      title={isCodex ? "Выберите клиент Codex" : "Выберите редакцию Antigravity"}
+                    />
+                  )}
                   {id === "webai" &&
                     state.config.web_ai_enabled &&
                     (vpnClean || Boolean(state.web_proxy_mode)) && (
@@ -861,9 +1181,12 @@ function App() {
               <IconTelegram size={12} />
               <span>@LunaPatcherAG</span>
             </button>
-            <span className="sideState">
-              <span className={`dot ${overallTone} ${busyNow || state.ag_running ? "pulse" : ""}`} />
-              <span>{busyNow ? "Запуск" : state.ag_running ? "Активен" : "Ожидание"}</span>
+            <span
+              className="sideState"
+              title={!sidebarExpanded ? (busyNow ? "Запуск" : sideActiveNow ? "Активен" : "Ожидание") : undefined}
+            >
+              <span className={`dot ${sideDotTone} ${busyNow || sideActiveNow ? "pulse" : ""}`} />
+              <span>{busyNow ? "Запуск" : sideActiveNow ? "Активен" : "Ожидание"}</span>
             </span>
           </div>
         </aside>
@@ -879,288 +1202,419 @@ function App() {
 
           {page === "overview" && (
             <div className="view" key="overview">
-              <div className="launchBlock">
-                <div className="launchHead">
-                  <div className="statusLine">
-                    <span className={`dot ${overallTone} ${busyNow || state.ag_running ? "pulse" : ""}`} />
-                    <span>
-                      {busyNow
-                        ? state.task_label
-                        : !hasLaunchTarget
-                        ? "Сначала выберите Antigravity для запуска"
-                        : state.ag_running
-                        ? "Antigravity запущен"
-                        : `Готово · ${launchTargetLabel}`}
-                    </span>
-                  </div>
-                  <div className="heroTitle">Antigravity</div>
-                </div>
-
-                <div className="launchActions">
+              <div className="modeSwitchWrap">
+                <div className={`modeSwitch ${isCodex ? "codex" : ""}`} role="tablist" aria-label="Выбор режима">
+                  <span className="modeSwitchThumb" aria-hidden="true" />
                   <button
                     type="button"
-                    className={`btnPrimary ${!hasLaunchTarget ? "locked" : ""}`}
-                    onClick={launch}
-                    disabled={busyNow || !hasLaunchTarget}
-                    title={!hasLaunchTarget ? "Выберите Antigravity 2.0, IDE или CLI во вкладке «Antigravity»" : undefined}
+                    role="tab"
+                    aria-selected={!isCodex}
+                    className={`modeSwitchBtn ${!isCodex ? "active" : ""}`}
+                    onClick={() => switchMode("antigravity")}
                   >
-                    {busyNow ? (
-                      <>
-                        <IconSpinner size={13} className="spin" />
-                        <span>Выполнение...</span>
-                      </>
-                    ) : (
-                      <>
-                        <IconPlay size={12} />
-                        <span>{state.ag_running ? "Перезапустить" : "Запустить"}</span>
-                      </>
-                    )}
+                    <AntigravityLogo size={12} />
+                    <span>Antigravity</span>
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isCodex}
+                    className={`modeSwitchBtn ${isCodex ? "active" : ""}`}
+                    onClick={() => switchMode("codex")}
+                  >
+                    <CodexLogo size={12} />
+                    <span>Codex</span>
+                  </button>
+                </div>
+              </div>
 
-                  {state.update_available && (
-                    <button
-                      type="button"
-                      className="btnUpdate"
-                      onClick={installUpdate}
-                      disabled={updatingNow || state.updating_app}
-                      title={`Доступна новая версия ${state.update_available.tag} на GitHub — нажмите для автоматического обновления`}
-                    >
-                      {updatingNow || state.updating_app ? (
-                        <>
-                          <IconSpinner size={12} className="spin" />
-                          <span>Обновление...</span>
-                        </>
-                      ) : (
-                        <>
-                          <IconDownload size={12} />
-                          <span>Обновить v{state.update_available.version}</span>
-                        </>
+              <div className="modePager">
+                <div className={`modeTrack ${isCodex ? "codex" : ""}`}>
+                  {/* Page 1: Antigravity */}
+                  <div className={`modePane ${!isCodex ? "active" : ""}`} aria-hidden={isCodex}>
+                    <div className="launchBlock">
+                      <div className="launchHead">
+                        <div className="statusLine">
+                          <span className={`dot ${overallTone} ${busyNow || state.ag_running ? "pulse" : ""}`} />
+                          <span>
+                            {busyNow
+                              ? state.task_label
+                              : !hasLaunchTarget
+                              ? "Сначала выберите Antigravity для запуска"
+                              : state.ag_running
+                              ? "Antigravity запущен"
+                              : `Готово · ${launchTargetLabel}`}
+                          </span>
+                        </div>
+                        <div className="heroTitle">Antigravity</div>
+                      </div>
+
+                      <div
+                        className={`launchActions ${
+                          Boolean(state.update_available) || !hasLaunchTarget || hasNetError ? "multi" : ""
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          className={`btnPrimary ${!hasLaunchTarget ? "locked" : ""}`}
+                          onClick={launch}
+                          disabled={busyNow || !hasLaunchTarget}
+                          title={!hasLaunchTarget ? "Выберите Antigravity 2.0, IDE или CLI во вкладке «Antigravity»" : undefined}
+                        >
+                          {busyNow ? (
+                            <>
+                              <IconSpinner size={13} className="spin" />
+                              <span>Выполнение...</span>
+                            </>
+                          ) : (
+                            <>
+                              <IconPlay size={12} />
+                              <span>{state.ag_running ? "Перезапустить" : "Запустить"}</span>
+                            </>
+                          )}
+                        </button>
+
+                        {state.update_available && (
+                          <button
+                            type="button"
+                            className="btnUpdate"
+                            onClick={installUpdate}
+                            disabled={updatingNow || state.updating_app}
+                            title={`Доступна новая версия ${state.update_available.tag} на GitHub — нажмите для автоматического обновления`}
+                          >
+                            {updatingNow || state.updating_app ? (
+                              <>
+                                <IconSpinner size={12} className="spin" />
+                                <span>Обновление...</span>
+                              </>
+                            ) : (
+                              <>
+                                <IconDownload size={12} />
+                                <span>Обновить v{state.update_available.version}</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        {!hasLaunchTarget ? (
+                          <button
+                            type="button"
+                            className="btnJump"
+                            onClick={() => setPage("antigravity")}
+                          >
+                            <span>Выбрать Antigravity</span>
+                            <IconArrowRight size={12} />
+                          </button>
+                        ) : (
+                          hasNetError && (
+                            <button
+                              type="button"
+                              className="btnSecondary"
+                              style={{ height: 34 }}
+                              onClick={repairDns}
+                              disabled={repairingDns || busyNow}
+                              title="Сбросить NRPT/кэш DNS, проверить Dnscache и переподобрать DoH"
+                            >
+                              <IconWrench size={12} className={repairingDns ? "spin" : ""} />
+                              <span>{repairingDns ? "Починка..." : "Починить DNS"}</span>
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="divider" />
+
+                    <div className="sectionLabel">Состояние</div>
+                    <div className="kvTable">
+                      <div className="kvRow">
+                        <span className="kvKey">Статус</span>
+                        <span className={`kvVal ${overallTone}`} title={overallText}>{overallText}</span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Последний ответ ИИ</span>
+                        <span className={`kvVal ${state.last_response_at ? "ok" : "muted"}`}>{aiResponseText}</span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Language Server</span>
+                        <span className={`kvVal ${state.ls_running ? "ok" : "muted"}`}>
+                          {state.ls_running ? "Активен" : "Остановлен"}
+                        </span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Патчи</span>
+                        <span className={`kvVal ${patchTone}`}>{state.patch_status}</span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Сеть / DNS</span>
+                        <span
+                          className={`kvVal ${hasNetError ? "err" : state.ag_proxy_port ? "ok" : ""}`}
+                          title={state.last_dns_error ?? state.network_mode}
+                        >
+                          {state.network_mode}
+                        </span>
+                      </div>
+                      {state.config.web_ai_enabled && (
+                        <div className="kvRow">
+                          <span className="kvKey">Веб-ИИ</span>
+                          <span
+                            className={`kvVal ${
+                              vpnActive && hasNetError
+                                ? "err"
+                                : vpnClean || state.web_proxy_mode
+                                ? "ok"
+                                : "muted"
+                            }`}
+                            title="ChatGPT, Claude, Gemini, NotebookLM, Grok, Copilot — работает через WARP MASQUE + системный PAC"
+                          >
+                            {vpnActive && hasNetError
+                              ? "Утечка VPN"
+                              : vpnClean
+                              ? "Через VPN"
+                              : state.web_proxy_mode ?? "Запуск..."}
+                          </span>
+                        </div>
                       )}
-                    </button>
-                  )}
+                      <div className="kvRow">
+                        <span className="kvKey">Система</span>
+                        <span
+                          className={`kvVal ${
+                            state.health.issues.length === 0
+                              ? "ok"
+                              : !state.health.dnscache_ok || !state.health.port53_ok || state.health.gpo_nrpt_warning
+                              ? "err"
+                              : "warn"
+                          }`}
+                          title={state.health.issues.join(" · ") || "Dnscache OK · Порт 53 OK · Antigravity найден"}
+                        >
+                          {state.health.summary}
+                        </span>
+                      </div>
+                    </div>
 
-                  {!hasLaunchTarget ? (
-                    <button
-                      type="button"
-                      className="btnJump"
-                      onClick={() => setPage("antigravity")}
-                    >
-                      <span>Выбрать Antigravity</span>
-                      <IconArrowRight size={12} />
-                    </button>
-                  ) : (
-                    hasNetError && (
+                    {state.last_dns_error && hasNetError ? (
                       <button
                         type="button"
-                        className="btnSecondary"
-                        style={{ height: 36 }}
-                        onClick={repairDns}
-                        disabled={repairingDns || busyNow}
-                        title="Сбросить NRPT/кэш DNS, проверить Dnscache и переподобрать DoH"
+                        className="dnsErrLink"
+                        onClick={() => setPage("dns")}
+                        title={state.last_dns_error}
                       >
-                        <IconWrench size={12} className={repairingDns ? "spin" : ""} />
-                        <span>{repairingDns ? "Починка..." : "Починить DNS"}</span>
+                        <IconGlobe size={12} />
+                        <span>{state.last_dns_error}</span>
                       </button>
-                    )
-                  )}
+                    ) : state.retry_prompt ? (
+                      <div className="retryHint" title={state.retry_prompt}>
+                        <IconSparkles size={12} />
+                        <span>{state.retry_prompt}</span>
+                      </div>
+                    ) : (
+                      state.last_auto_heal && (
+                        <div className="healNote" title={state.last_auto_heal}>
+                          <IconSparkles size={12} />
+                          <span>{state.last_auto_heal}</span>
+                        </div>
+                      )
+                    )}
+                  </div>
+
+                  {/* Page 2: Codex */}
+                  <div className={`modePane ${isCodex ? "active" : ""}`} aria-hidden={!isCodex}>
+                    <div className="launchBlock">
+                      <div className="launchHead">
+                        <div className="statusLine">
+                          <span className={`dot ${codexTone} ${busyNow || state.codex_running ? "pulse" : ""}`} />
+                          <span>
+                            {busyNow
+                              ? state.task_label
+                              : !hasCodexLaunchTarget
+                              ? "Сначала выберите клиент Codex для запуска"
+                              : state.codex_running
+                              ? "Codex запущен"
+                              : `Готово · ${codexTargetLabel}`}
+                          </span>
+                        </div>
+                        <div className="heroTitle">Codex</div>
+                      </div>
+
+                      <div
+                        className={`launchActions ${
+                          Boolean(state.update_available) || !hasCodexLaunchTarget ? "multi" : ""
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          className={`btnPrimary ${!hasCodexLaunchTarget ? "locked" : ""}`}
+                          onClick={launchCodex}
+                          disabled={busyNow || !hasCodexLaunchTarget}
+                          title={!hasCodexLaunchTarget ? "Выберите Codex Desktop, CLI или IDE во вкладке «Codex»" : undefined}
+                        >
+                          {busyNow ? (
+                            <>
+                              <IconSpinner size={13} className="spin" />
+                              <span>Выполнение...</span>
+                            </>
+                          ) : (
+                            <>
+                              <IconPlay size={12} />
+                              <span>{state.codex_running ? "Перезапустить" : "Запустить"}</span>
+                            </>
+                          )}
+                        </button>
+
+                        {state.update_available && (
+                          <button
+                            type="button"
+                            className="btnUpdate"
+                            onClick={installUpdate}
+                            disabled={updatingNow || state.updating_app}
+                            title={`Доступна новая версия ${state.update_available.tag} на GitHub`}
+                          >
+                            <IconDownload size={12} />
+                            <span>Обновить v{state.update_available.version}</span>
+                          </button>
+                        )}
+
+                        {!hasCodexLaunchTarget && (
+                          <button
+                            type="button"
+                            className="btnJump"
+                            onClick={() => setPage("antigravity")}
+                          >
+                            <span>Выбрать Codex</span>
+                            <IconArrowRight size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="divider" />
+
+                    <div className="sectionLabel">Состояние</div>
+                    <div className="kvTable">
+                      <div className="kvRow">
+                        <span className="kvKey">Статус</span>
+                        <span className={`kvVal ${codexTone}`} title={codexOverallText}>{codexOverallText}</span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Ответ OpenAI API</span>
+                        <span className={`kvVal ${state.codex_last_response_at ? "ok" : "muted"}`}>{codexResponseText}</span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Транспорт</span>
+                        <span className={`kvVal ${vpnActive && hasNetError ? "err" : codexNetReady ? "ok" : "muted"}`}>
+                          {vpnActive && hasNetError
+                            ? "Утечка VPN"
+                            : vpnClean
+                            ? "Через VPN"
+                            : state.web_proxy_mode ?? "Запуск при старте"}
+                        </span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Прокси Codex</span>
+                        <span className={`kvVal ${state.codex_proxy_port || vpnClean ? "ok" : "muted"}`}>
+                          {vpnClean
+                            ? "Напрямую (VPN)"
+                            : state.codex_proxy_port
+                            ? `127.0.0.1:${state.codex_proxy_port} (selective)`
+                            : "Ожидание"}
+                        </span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Клиенты</span>
+                        <span className={`kvVal ${hasCodexLaunchTarget ? "" : "warn"}`}>{codexTargetLabel}</span>
+                      </div>
+                      <div className="kvRow">
+                        <span className="kvKey">Бинарный патч</span>
+                        <span className="kvVal ok">Не требуется</span>
+                      </div>
+                    </div>
+
+                    {vpnActive && hasNetError && (
+                      <div className="healNote" title={state.network_mode}>
+                        <IconSparkles size={12} />
+                        <span>Утечка VPN (RU/BY) — смените сервер VPN</span>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
-
-              <div className="divider" />
-
-              <div className="sectionLabel">Состояние</div>
-              <div className="kvTable">
-                <div className="kvRow">
-                  <span className="kvKey">Статус</span>
-                  <span className={`kvVal ${overallTone}`} title={overallText}>{overallText}</span>
-                </div>
-                <div className="kvRow">
-                  <span className="kvKey">Последний ответ ИИ</span>
-                  <span className={`kvVal ${state.last_response_at ? "ok" : "muted"}`}>{aiResponseText}</span>
-                </div>
-                <div className="kvRow">
-                  <span className="kvKey">Language Server</span>
-                  <span className={`kvVal ${state.ls_running ? "ok" : "muted"}`}>
-                    {state.ls_running ? "Активен" : "Остановлен"}
-                  </span>
-                </div>
-                <div className="kvRow">
-                  <span className="kvKey">Патчи</span>
-                  <span className={`kvVal ${patchTone}`}>{state.patch_status}</span>
-                </div>
-                <div className="kvRow">
-                  <span className="kvKey">Сеть / DNS</span>
-                  <span
-                    className={`kvVal ${hasNetError ? "err" : ""}`}
-                    title={state.last_dns_error ?? state.network_mode}
-                  >
-                    {state.network_mode}
-                  </span>
-                </div>
-                {state.config.web_ai_enabled && (
-                  <div className="kvRow">
-                    <span className="kvKey">Веб-ИИ</span>
-                    <span
-                      className={`kvVal ${
-                        vpnActive && hasNetError
-                          ? "err"
-                          : vpnClean || state.web_proxy_mode
-                          ? "ok"
-                          : "muted"
-                      }`}
-                      title="ChatGPT, Claude, Gemini, NotebookLM, Grok, Copilot — работает через WARP MASQUE + системный PAC"
-                    >
-                      {vpnActive && hasNetError
-                        ? "Утечка VPN"
-                        : vpnClean
-                        ? "Через VPN"
-                        : state.web_proxy_mode ?? "Запуск..."}
-                    </span>
-                  </div>
-                )}
-                <div className="kvRow">
-                  <span className="kvKey">Система</span>
-                  <span
-                    className={`kvVal ${
-                      state.health.issues.length === 0
-                        ? "ok"
-                        : !state.health.dnscache_ok || !state.health.port53_ok || state.health.gpo_nrpt_warning
-                        ? "err"
-                        : "warn"
-                    }`}
-                    title={state.health.issues.join(" · ") || "Dnscache OK · Порт 53 OK · Antigravity найден"}
-                  >
-                    {state.health.summary}
-                  </span>
-                </div>
-              </div>
-
-              {state.last_dns_error && hasNetError ? (
-                <button
-                  type="button"
-                  className="dnsErrLink"
-                  onClick={() => setPage("dns")}
-                  title={state.last_dns_error}
-                >
-                  <IconGlobe size={12} />
-                  <span>{state.last_dns_error}</span>
-                </button>
-              ) : state.retry_prompt ? (
-                <div className="retryHint" title={state.retry_prompt}>
-                  <IconSparkles size={12} />
-                  <span>{state.retry_prompt}</span>
-                </div>
-              ) : (
-                state.last_auto_heal && (
-                  <div className="healNote" title={state.last_auto_heal}>
-                    <IconSparkles size={12} />
-                    <span>{state.last_auto_heal}</span>
-                  </div>
-                )
-              )}
             </div>
           )}
 
           {page === "antigravity" && (
             <div className="view" key="antigravity">
-              <div className="viewHeader">
-                <span className="viewTitle">Antigravity</span>
-                <span className={`viewMeta ${savedFlash ? "ok" : hasLaunchTarget ? "ok" : "warn"}`}>
-                  {savedFlash ? "Сохранено" : launchTargetLabel}
-                </span>
-              </div>
+              <div className="modePager">
+                <div className={`modeTrack ${isCodex ? "codex" : ""}`}>
+                  {/* Page 1: Antigravity editions */}
+                  <div className={`modePane ${!isCodex ? "active" : ""}`} aria-hidden={isCodex}>
+                    <div className="viewHeader">
+                      <span className="viewTitle">Antigravity</span>
+                      <span className={`viewMeta ${savedFlash ? "ok" : hasLaunchTarget ? "ok" : "warn"}`}>
+                        {savedFlash ? "Сохранено" : launchTargetLabel}
+                      </span>
+                    </div>
 
-              <div className="scrollArea editionScroll">
-                <div className="editionList">
-                  {editions.map((ed) => {
-                    const draft = pathDrafts[ed.key];
-                    const showClear = draft.trim().length > 0 || Boolean(ed.custom);
-                    return (
-                      <div className={`editionCard ${ed.checked ? "selected" : ""}`} key={ed.key}>
-                        <div className="editionTop" onClick={ed.toggle}>
-                          <div className="editionMeta">
-                            <span className="editionTitle">{ed.title}</span>
-                            <span className="editionTag">{ed.tag}</span>
-                          </div>
-                          <div className="editionRight">
-                            <span
-                              className={`pathBadge ${ed.valid ? "ok" : ed.checked ? "err" : "muted"}`}
-                              title={ed.detected ?? "Не найдено автоматически"}
-                            >
-                              {ed.valid ? "Найден" : "Не найден"}
-                            </span>
-                            <Toggle checked={ed.checked} onChange={ed.toggle} />
-                          </div>
-                        </div>
-                        <div className="pathRow">
-                          <input
-                            className="input pathInput"
-                            placeholder={ed.placeholder}
-                            value={draft}
-                            onFocus={() => {
-                              focusedPathRef.current = ed.key;
-                            }}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setPathDrafts((prev) => ({ ...prev, [ed.key]: val }));
-                            }}
-                            onBlur={() => {
-                              focusedPathRef.current = null;
-                              commitPathDraft(ed.key);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                (e.target as HTMLInputElement).blur();
-                              }
-                            }}
-                          />
+                    <div className="scrollArea editionScroll">
+                      <div className="editionList">{editions.map(renderEditionCard)}</div>
+                    </div>
+
+                    <div className="agFooter">
+                      {!hasLaunchTarget ? (
+                        <span className="agHint warn">
+                          Включите 2.0, IDE или CLI выше, чтобы разблокировать запуск и патч
+                        </span>
+                      ) : (
+                        <>
+                          <span className="agHint ok">Запуск после патча: {launchTargetLabel}</span>
                           <button
                             type="button"
-                            className="btnSecondary pathPickBtn"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => pickPath(ed.key)}
-                            title={`Выбрать файл ${ed.title}`}
+                            className="btnSecondary"
+                            style={{ height: 24, padding: "0 9px", fontSize: 10.5 }}
+                            onClick={() => setPage("overview")}
                           >
-                            <IconFolder size={12} />
-                            <span>Обзор</span>
+                            <span>К запуску</span>
+                            <IconArrowRight size={11} />
                           </button>
-                          {showClear && (
-                            <button
-                              type="button"
-                              className="iconBtn danger"
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => clearPathDraft(ed.key)}
-                              title="Сбросить на автопоиск"
-                            >
-                              <IconX size={12} />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
 
-              <div className="agFooter">
-                {!hasLaunchTarget ? (
-                  <span className="agHint warn">
-                    Включите 2.0, IDE или CLI выше, чтобы разблокировать запуск и патч
-                  </span>
-                ) : (
-                  <>
-                    <span className="agHint ok">Запуск после патча: {launchTargetLabel}</span>
-                    <button
-                      type="button"
-                      className="btnSecondary"
-                      style={{ height: 24, padding: "0 9px", fontSize: 10.5 }}
-                      onClick={() => setPage("overview")}
-                    >
-                      <span>К запуску</span>
-                      <IconArrowRight size={11} />
-                    </button>
-                  </>
-                )}
+                  {/* Page 2: Codex clients */}
+                  <div className={`modePane ${isCodex ? "active" : ""}`} aria-hidden={!isCodex}>
+                    <div className="viewHeader">
+                      <span className="viewTitle">Codex</span>
+                      <span className={`viewMeta ${savedFlash ? "ok" : hasCodexLaunchTarget ? "ok" : "warn"}`}>
+                        {savedFlash ? "Сохранено" : codexTargetLabel}
+                      </span>
+                    </div>
+
+                    <div className="scrollArea editionScroll">
+                      <div className="editionList">{codexEditions.map(renderEditionCard)}</div>
+                    </div>
+
+                    <div className="agFooter">
+                      {!hasCodexLaunchTarget ? (
+                        <span className="agHint warn">
+                          Включите Desktop, CLI или IDE выше для запуска Codex через обход
+                        </span>
+                      ) : (
+                        <>
+                          <span className="agHint ok">Запуск через обход: {codexTargetLabel}</span>
+                          <button
+                            type="button"
+                            className="btnSecondary"
+                            style={{ height: 24, padding: "0 9px", fontSize: 10.5 }}
+                            onClick={() => setPage("overview")}
+                          >
+                            <span>К запуску</span>
+                            <IconArrowRight size={11} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -1270,9 +1724,35 @@ function App() {
           {page === "dns" && (
             <div className="view" key="dns">
               <div className="viewHeader">
-                <span className="viewTitle">Smart DNS</span>
+                <span className="viewTitle">Сеть / DNS</span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <span className="viewMeta">DoH + HTTP/2</span>
+                  <div
+                    className={`modeSwitch transportSwitch ${state.config.ag_transport === "smart_dns" ? "right" : ""}`}
+                    role="tablist"
+                    aria-label="Транспорт Antigravity"
+                  >
+                    <span className="modeSwitchThumb" aria-hidden="true" />
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={state.config.ag_transport === "warp"}
+                      className={`modeSwitchBtn ${state.config.ag_transport === "warp" ? "active" : ""}`}
+                      onClick={() => patchConfig({ ag_transport: "warp" })}
+                      title="WARP MASQUE без NRPT (авто-резерв на Smart DNS)"
+                    >
+                      <span>WARP</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={state.config.ag_transport === "smart_dns"}
+                      className={`modeSwitchBtn ${state.config.ag_transport === "smart_dns" ? "active" : ""}`}
+                      onClick={() => patchConfig({ ag_transport: "smart_dns", smart_dns_enabled: true })}
+                      title="Классический Smart DNS (DoH + NRPT)"
+                    >
+                      <span>Smart DNS</span>
+                    </button>
+                  </div>
                   <Toggle
                     checked={state.config.smart_dns_enabled}
                     onChange={(v) => patchConfig({ smart_dns_enabled: v })}
@@ -1282,9 +1762,24 @@ function App() {
 
               <div className="dnsControls">
                 <div className="dnsBest">
-                  <span className="dnsBestLabel">Приоритетный сервер</span>
-                  <span className="dnsBestHost" title={state.config.best_doh_url ?? undefined}>
-                    {state.config.best_doh_url ? extractHost(state.config.best_doh_url) : "Автовыбор при запуске"}
+                  <span className="dnsBestLabel">
+                    {state.config.ag_transport === "warp"
+                      ? "WARP MASQUE · авто-резерв: Smart DNS"
+                      : "Приоритетный сервер Smart DNS"}
+                  </span>
+                  <span
+                    className="dnsBestHost"
+                    title={
+                      state.config.ag_transport === "warp"
+                        ? state.network_mode
+                        : state.config.best_doh_url ?? undefined
+                    }
+                  >
+                    {state.config.ag_transport === "warp"
+                      ? state.network_mode
+                      : state.config.best_doh_url
+                      ? extractHost(state.config.best_doh_url)
+                      : "Автовыбор при запуске"}
                   </span>
                 </div>
                 <div className="dnsBtnGroup">
@@ -1316,24 +1811,71 @@ function App() {
                 </div>
               )}
 
-              <div className="addRow">
-                <input
-                  className="input"
-                  placeholder="https://dns.dagami.ru/dns-query"
-                  value={dnsInput}
-                  onChange={(e) => {
-                    setDnsInput(e.target.value);
-                    if (dnsError) setDnsError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") addDns();
-                  }}
-                />
-                <button type="button" className="btnSecondary" onClick={addDns} style={{ width: 32, padding: 0 }} title="Добавить">
-                  <IconPlus size={14} />
-                </button>
-              </div>
-              {dnsError && <div className="errLine">{dnsError}</div>}
+              {state.config.ag_transport === "warp" ? (
+                <>
+                  <div className="addRow">
+                    <input
+                      className="input"
+                      placeholder="Свой прокси (опц.): socks5://host:port или http://host:port"
+                      value={proxyDraft}
+                      onFocus={() => {
+                        proxyFocusedRef.current = true;
+                      }}
+                      onBlur={() => {
+                        proxyFocusedRef.current = false;
+                      }}
+                      onChange={(e) => {
+                        setProxyDraft(e.target.value);
+                        if (proxyError) setProxyError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") saveCustomProxy();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btnSecondary"
+                      onClick={saveCustomProxy}
+                      style={{ height: 30, padding: "0 10px", fontSize: 11 }}
+                      title="Применить свой SOCKS5 / HTTP прокси вместо публичных SNI-нод"
+                    >
+                      <IconCheck size={12} />
+                    </button>
+                    {(proxyDraft.trim().length > 0 || Boolean(state.config.custom_proxy_url)) && (
+                      <button
+                        type="button"
+                        className="iconBtn danger"
+                        onClick={clearCustomProxy}
+                        title="Отключить свой прокси (вернуться на WARP MASQUE)"
+                      >
+                        <IconX size={12} />
+                      </button>
+                    )}
+                  </div>
+                  {proxyError && <div className="errLine">{proxyError}</div>}
+                </>
+              ) : (
+                <>
+                  <div className="addRow">
+                    <input
+                      className="input"
+                      placeholder="https://dns.dagami.ru/dns-query"
+                      value={dnsInput}
+                      onChange={(e) => {
+                        setDnsInput(e.target.value);
+                        if (dnsError) setDnsError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") addDns();
+                      }}
+                    />
+                    <button type="button" className="btnSecondary" onClick={addDns} style={{ width: 32, padding: 0 }} title="Добавить">
+                      <IconPlus size={14} />
+                    </button>
+                  </div>
+                  {dnsError && <div className="errLine">{dnsError}</div>}
+                </>
+              )}
 
               <div className="scrollArea">
                 {state.config.custom_doh_urls.length > 0 && (

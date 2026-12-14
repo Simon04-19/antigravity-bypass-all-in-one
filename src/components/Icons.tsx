@@ -41,6 +41,15 @@ export function AntigravityLogo({ size = 14, ...props }: IconProps) {
   );
 }
 
+export function CodexLogo({ size = 14, ...props }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>
+      <path d="M12 2.8L20 7.4v9.2L12 21.2 4 16.6V7.4L12 2.8z" />
+      <path d="M9.5 9.8L7.2 12l2.3 2.2M14.5 9.8l2.3 2.2-2.3 2.2M12.9 9.2l-1.8 5.6" />
+    </svg>
+  );
+}
+
 export function IconHome({ size = 14, strokeWidth = 1.7, ...props }: IconProps) {
   return (
     <svg {...base(size, strokeWidth)} {...props}>
@@ -257,6 +266,14 @@ export function IconArrowRight({ size = 13, strokeWidth = 1.8, ...props }: IconP
   return (
     <svg {...base(size, strokeWidth)} {...props}>
       <path d="M5 12h14M13 6l6 6-6 6" />
+    </svg>
+  );
+}
+
+export function IconChevronRight({ size = 12, strokeWidth = 2, ...props }: IconProps) {
+  return (
+    <svg {...base(size, strokeWidth)} {...props}>
+      <path d="M9.5 6l6 6-6 6" />
     </svg>
   );
 }

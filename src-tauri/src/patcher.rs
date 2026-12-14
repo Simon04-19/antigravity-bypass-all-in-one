@@ -191,6 +191,12 @@ pub struct AgFiles {
     pub cli_client: Option<PathBuf>,
 }
 
+pub struct CodexFiles {
+    pub desktop_client: Option<PathBuf>,
+    pub cli_client: Option<PathBuf>,
+    pub ide_client: Option<PathBuf>,
+}
+
 pub fn ag2_default_dir() -> PathBuf {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     PathBuf::from(local).join("Programs").join("antigravity")
@@ -302,9 +308,24 @@ fn resolve_exe_in_dir(dir: &Path, expected_names: &[&str], depth: usize) -> Opti
     None
 }
 
+fn is_existing_exe_file(p: &Path) -> bool {
+    if p.is_file() {
+        return true;
+    }
+    // Windows MSIX AppExecutionAlias (IO_REPARSE_TAG_APPEXECLINK) fails `metadata()` with error 1920,
+    // so check `symlink_metadata()` when the file lives under Microsoft\WindowsApps.
+    let low = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    if low.contains("\\microsoft\\windowsapps\\") {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            return !meta.is_dir();
+        }
+    }
+    false
+}
+
 fn resolve_custom_exe(raw: Option<&str>, expected_names: &[&str]) -> Option<PathBuf> {
     let p = clean_user_path(raw)?;
-    if p.is_file() {
+    if is_existing_exe_file(&p) {
         let name = p.file_name()?.to_str()?.to_lowercase();
         if expected_names.iter().any(|&e| name == e) {
             return Some(p);
@@ -623,6 +644,402 @@ pub fn find_ag_files_with_paths(
     }
 }
 
+/// Finds installed OpenAI Codex MSIX package root folders from Windows AppModel registry & Program Files\WindowsApps.
+fn find_codex_msix_package_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(pkgs) = hkcu.open_subkey(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+    ) {
+        for name in pkgs.enum_keys().flatten() {
+            let low = name.to_lowercase();
+            if low.starts_with("openai.codex_") {
+                if let Ok(sub) = pkgs.open_subkey(&name) {
+                    if let Ok(root) = sub.get_value::<String, _>("PackageRootFolder") {
+                        let clean = root.trim().trim_matches('"');
+                        if !clean.is_empty() {
+                            let p = PathBuf::from(clean);
+                            if p.is_dir() {
+                                roots.push((low, p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let wa = PathBuf::from(pf).join("WindowsApps");
+        if let Ok(rd) = fs::read_dir(&wa) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let low = name.to_lowercase();
+                        if low.starts_with("openai.codex_") {
+                            roots.push((low, p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Sort descending so newest version wins if multiple exist.
+    roots.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    for (_, p) in roots {
+        push_unique_path(&mut out, p);
+    }
+    out
+}
+
+fn auto_detect_codex_desktop() -> Option<PathBuf> {
+    // 1. Official MSIX AppExecutionAlias under %LOCALAPPDATA%\Microsoft\WindowsApps\OpenAI.Codex_*
+    //    (preserves MSIX Package Identity AND inherits HTTPS_PROXY / NO_PROXY from LunaPatcher).
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let wa = PathBuf::from(&local).join("Microsoft").join("WindowsApps");
+        if let Ok(rd) = fs::read_dir(&wa) {
+            for entry in rd.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let is_codex_pkg = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_lowercase().starts_with("openai.codex_"))
+                    .unwrap_or(false);
+                if is_codex_pkg {
+                    for alias in ["chatgpt-desktop.exe", "codex.exe", "openai-codex.exe"] {
+                        let cand = dir.join(alias);
+                        if is_existing_exe_file(&cand) {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Official MSIX PackageRootFolder (<root>\app\Codex.exe or <root>\app\ChatGPT.exe).
+    for root in find_codex_msix_package_roots() {
+        for rel in [r"app\Codex.exe", r"app\ChatGPT.exe", "Codex.exe"] {
+            let cand = root.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    // 3. Standard user/system installer & portable locations + Uninstall registry.
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() && !is_broad_shared_dir(&p) {
+            push_unique_path(&mut dirs, p);
+        }
+    };
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let l = PathBuf::from(&local);
+        push(l.join("Programs").join("Codex"));
+        push(l.join("Programs").join("OpenAI Codex"));
+        push(l.join("Programs").join("OpenAI").join("Codex"));
+        push(l.join("Programs").join("ChatGPT"));
+        push(l.join("Codex"));
+        push(l.join("OpenAI").join("Codex"));
+        push(l.join("OpenAI"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let p = PathBuf::from(pf);
+        push(p.join("Codex"));
+        push(p.join("OpenAI Codex"));
+        push(p.join("OpenAI").join("Codex"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        let p = PathBuf::from(pf86);
+        push(p.join("Codex"));
+        push(p.join("OpenAI Codex"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(profile);
+        push(p.join("scoop").join("apps").join("codex").join("current"));
+        push(p.join("scoop").join("apps").join("openai-codex").join("current"));
+    }
+
+    let uninstall_roots = [
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ];
+    for (root, sub) in uninstall_roots {
+        if let Ok(key) = RegKey::predef(root).open_subkey(sub) {
+            for name in key.enum_keys().flatten() {
+                if let Ok(app_key) = key.open_subkey(&name) {
+                    let disp: String = app_key.get_value("DisplayName").unwrap_or_default();
+                    let low = disp.to_lowercase();
+                    if low.contains("codex") && !low.contains("lunapatcher") {
+                        if let Ok(loc) = app_key.get_value::<String, _>("InstallLocation") {
+                            let clean = loc.trim().trim_matches('"');
+                            if !clean.is_empty() {
+                                push(PathBuf::from(clean));
+                            }
+                        }
+                        if let Ok(icon) = app_key.get_value::<String, _>("DisplayIcon") {
+                            let clean = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
+                            if let Some(parent) = Path::new(clean).parent() {
+                                push(parent.to_path_buf());
+                            }
+                        }
+                        if let Ok(uninst) = app_key.get_value::<String, _>("UninstallString") {
+                            let clean = uninst.trim().trim_start_matches('"');
+                            let exe_part = clean.split('"').next().unwrap_or(clean).trim();
+                            if !exe_part.to_lowercase().contains("msiexec") {
+                                if let Some(parent) = Path::new(exe_part).parent() {
+                                    push(parent.to_path_buf());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for dir in dirs {
+        if let Some(exe) = resolve_exe_in_dir(
+            &dir,
+            &["codex.exe", "openai codex.exe", "chatgpt-desktop.exe", "chatgpt.exe"],
+            0,
+        ) {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+fn auto_detect_codex_cli() -> Option<PathBuf> {
+    const NAMES: &[&str] = &["codex.exe", "codex.cmd"];
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() {
+            push_unique_path(&mut dirs, p);
+        }
+    };
+
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let a = PathBuf::from(appdata);
+        push(a.join("npm"));
+        push(a.join("Yarn").join("bin"));
+    }
+    if let Ok(pnpm_home) = std::env::var("PNPM_HOME") {
+        let clean = pnpm_home.trim().trim_matches('"');
+        if !clean.is_empty() && !clean.starts_with(r"\\") {
+            push(PathBuf::from(clean));
+        }
+    }
+    if let Ok(nvm) = std::env::var("NVM_SYMLINK") {
+        let clean = nvm.trim().trim_matches('"');
+        if !clean.is_empty() && !clean.starts_with(r"\\") {
+            push(PathBuf::from(clean));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let l = PathBuf::from(&local);
+        push(l.join("pnpm"));
+        push(l.join("Yarn").join("bin"));
+        push(l.join("codex").join("bin"));
+        push(l.join("codex"));
+        push(l.join("OpenAI").join("codex").join("bin"));
+        push(l.join("OpenAI").join("codex"));
+        push(l.join("Microsoft").join("WinGet").join("Links"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(&profile);
+        push(p.join(".codex").join("bin"));
+        push(p.join(".cargo").join("bin"));
+        push(p.join(".local").join("bin"));
+        push(p.join(".bun").join("bin"));
+        push(p.join(".volta").join("bin"));
+        push(p.join("scoop").join("shims"));
+        push(p.join("scoop").join("apps").join("codex").join("current"));
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        push(PathBuf::from(pd).join("chocolatey").join("bin"));
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for seg in path_env.split(';') {
+            let trimmed = seg.trim().trim_matches('"');
+            if !trimmed.is_empty() && !trimmed.starts_with(r"\\") {
+                push(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    for dir in dirs {
+        for name in NAMES {
+            let cand = dir.join(name);
+            if is_existing_exe_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    // Fallback 1: bundled native Rust `codex.exe` inside official MSIX OpenAI Codex Desktop package.
+    for root in find_codex_msix_package_roots() {
+        let bundled = root.join("app").join("resources").join("codex.exe");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+
+    // Fallback 2: bundled `codex.exe` inside VS Code / Cursor OpenAI Codex extension.
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(profile);
+        for ext_root in [p.join(".vscode").join("extensions"), p.join(".cursor").join("extensions")] {
+            if let Ok(rd) = fs::read_dir(&ext_root) {
+                let mut matches: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|d| {
+                        d.is_dir()
+                            && d.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| n.to_lowercase().starts_with("openai.chatgpt-"))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                matches.sort_by(|a, b| b.cmp(a));
+                for ext in matches {
+                    for rel in [
+                        r"bin\windows-x86_64\codex.exe",
+                        r"bin\win32-x64\codex.exe",
+                        r"bin\codex.exe",
+                    ] {
+                        let cand = ext.join(rel);
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn auto_detect_codex_ide() -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() && !is_broad_shared_dir(&p) {
+            push_unique_path(&mut dirs, p);
+        }
+    };
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let l = PathBuf::from(local);
+        push(l.join("Programs").join("Microsoft VS Code"));
+        push(l.join("Programs").join("cursor"));
+        push(l.join("Programs").join("Microsoft VS Code Insiders"));
+        push(l.join("Programs").join("Windsurf"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let p = PathBuf::from(pf);
+        push(p.join("Microsoft VS Code"));
+        push(p.join("cursor"));
+        push(p.join("Microsoft VS Code Insiders"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        push(PathBuf::from(pf86).join("Microsoft VS Code"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(profile);
+        push(p.join("scoop").join("apps").join("vscode").join("current"));
+        push(p.join("scoop").join("apps").join("cursor").join("current"));
+    }
+    for dir in dirs {
+        if let Some(exe) = resolve_exe_in_dir(
+            &dir,
+            &["code.exe", "cursor.exe", "code - insiders.exe", "windsurf.exe"],
+            0,
+        ) {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+pub fn find_codex_files_with_paths(
+    desktop_path: Option<&str>,
+    cli_path: Option<&str>,
+    ide_path: Option<&str>,
+) -> CodexFiles {
+    let desktop_client = if clean_user_path(desktop_path).is_some() {
+        resolve_custom_exe(
+            desktop_path,
+            &["codex.exe", "openai codex.exe", "chatgpt.exe", "chatgpt-desktop.exe"],
+        )
+    } else {
+        auto_detect_codex_desktop()
+    };
+    let cli_client = if clean_user_path(cli_path).is_some() {
+        resolve_custom_exe(cli_path, &["codex.exe", "codex.cmd"])
+    } else {
+        auto_detect_codex_cli()
+    };
+    let ide_client = if clean_user_path(ide_path).is_some() {
+        resolve_custom_exe(
+            ide_path,
+            &["code.exe", "cursor.exe", "code - insiders.exe", "windsurf.exe"],
+        )
+    } else {
+        auto_detect_codex_ide()
+    };
+    CodexFiles {
+        desktop_client,
+        cli_client,
+        ide_client,
+    }
+}
+
+/// Single-pass process scan returning `(ag_gui, ag_cli, ag_ls, codex)`.
+/// Ignores background Windows services like `codex-windows-sandbox-service.exe`.
+pub fn detect_running_clients() -> (bool, bool, bool, bool) {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    let mut ag_gui = false;
+    let mut ag_cli = false;
+    let mut ag_ls = false;
+    let mut codex = false;
+    for p in sys.processes().values() {
+        let name = p.name().to_string_lossy().to_lowercase();
+        if is_ag_gui_proc(&name) {
+            ag_gui = true;
+        } else if is_cli_process(&name) {
+            ag_cli = true;
+        } else if matches!(
+            name.as_str(),
+            "codex.exe" | "codex" | "openai codex.exe" | "chatgpt-desktop.exe"
+        ) {
+            codex = true;
+        } else if name == "chatgpt.exe" {
+            if p.exe()
+                .map(|e| e.to_string_lossy().to_lowercase().contains("openai.codex"))
+                .unwrap_or(false)
+            {
+                codex = true;
+            }
+        } else {
+            let exe_low = p.exe().map(|e| e.to_string_lossy().to_lowercase());
+            if is_ag_backend_proc(&name, exe_low.as_deref()) {
+                ag_ls = true;
+            }
+        }
+    }
+    (ag_gui, ag_cli, ag_ls, codex)
+}
+
 pub fn is_ag_gui_proc(name_low: &str) -> bool {
     matches!(
         name_low,
@@ -651,27 +1068,7 @@ pub fn is_ag_backend_proc(name_low: &str, exe_path_low: Option<&str>) -> bool {
 
 /// Returns (gui_running, cli_running, ls_running) without accidentally matching Windsurf/Codeium language servers.
 pub fn is_antigravity_running() -> (bool, bool, bool) {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
-    );
-    let mut gui = false;
-    let mut cli = false;
-    let mut ls = false;
-    for p in sys.processes().values() {
-        let name = p.name().to_string_lossy().to_lowercase();
-        if is_ag_gui_proc(&name) {
-            gui = true;
-        } else if is_cli_process(&name) {
-            cli = true;
-        } else {
-            let exe_low = p.exe().map(|e| e.to_string_lossy().to_lowercase());
-            if is_ag_backend_proc(&name, exe_low.as_deref()) {
-                ls = true;
-            }
-        }
-    }
+    let (gui, cli, ls, _) = detect_running_clients();
     (gui, cli, ls)
 }
 
@@ -721,8 +1118,8 @@ pub fn kill_antigravity() -> usize {
     killed
 }
 
-fn build_clean_env_block() -> Vec<u16> {
-    let blocked = ["AG_LS_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+fn build_env_block(proxy_url: Option<&str>) -> Vec<u16> {
+    let blocked = ["AG_LS_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
     // Use vars_os() so unpaired UTF-16 surrogates never panic, and sort by uppercase UTF-16 as Windows requires.
     let mut vars: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = std::env::vars_os()
         .filter(|(k, _)| {
@@ -736,6 +1133,19 @@ fn build_clean_env_block() -> Vec<u16> {
             (sort_key, kw, vw)
         })
         .collect();
+    if let Some(proxy) = proxy_url {
+        for (k, v) in [
+            ("HTTP_PROXY", proxy),
+            ("HTTPS_PROXY", proxy),
+            ("NO_PROXY", "localhost,127.0.0.1,::1,.local"),
+        ] {
+            vars.push((
+                k.encode_utf16().collect(),
+                k.encode_utf16().collect(),
+                v.encode_utf16().collect(),
+            ));
+        }
+    }
     vars.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut block: Vec<u16> = Vec::new();
@@ -758,6 +1168,16 @@ fn spawn_unelevated_cmd(
     cmd_line: &str,
     work_dir: Option<&Path>,
     extra_flags: u32,
+) -> Result<(), String> {
+    spawn_unelevated_cmd_env(app, cmd_line, work_dir, extra_flags, None)
+}
+
+fn spawn_unelevated_cmd_env(
+    app: Option<&Path>,
+    cmd_line: &str,
+    work_dir: Option<&Path>,
+    extra_flags: u32,
+    proxy_url: Option<&str>,
 ) -> Result<(), String> {
     unsafe {
         let shell_hwnd = GetShellWindow();
@@ -799,7 +1219,7 @@ fn spawn_unelevated_cmd(
         let w_app = app.map(|p| to_wide_null(p.as_os_str()));
         let mut w_cmd = to_wide_null(OsStr::new(cmd_line));
         let w_dir = work_dir.map(|p| to_wide_null(p.as_os_str()));
-        let env_block = build_clean_env_block();
+        let env_block = build_env_block(proxy_url);
 
         let mut si: StartupInfoW = std::mem::zeroed();
         si.cb = std::mem::size_of::<StartupInfoW>() as u32;
@@ -880,37 +1300,6 @@ fn validate_cmd_safe_path(path: &Path) -> Result<String, String> {
     Ok(s)
 }
 
-fn spawn_gui_clean(client: &Path) -> Result<String, String> {
-    let safe_path = validate_gui_safe_path(client)?;
-    let cmd = format!("\"{}\"", safe_path);
-    spawn_unelevated_cmd(Some(client), &cmd, client.parent(), 0).map_err(|e| {
-        format!(
-            "Не удалось запустить {} без прав администратора (проверьте explorer.exe): {}",
-            safe_path, e
-        )
-    })?;
-    Ok(safe_path)
-}
-
-fn spawn_cli_clean(cli: &Path) -> Result<String, String> {
-    let safe_cli = validate_cmd_safe_path(cli)?;
-    let comspec_path = system32_exe("cmd.exe");
-    let user_dir = std::env::var("USERPROFILE")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
-    let work_dir = user_dir.as_deref().or_else(|| cli.parent());
-
-    let cmd = format!("\"{}\" /D /V:OFF /K \"\"{}\"\"", comspec_path.display(), safe_cli);
-    spawn_unelevated_cmd(Some(&comspec_path), &cmd, work_dir, CREATE_NEW_CONSOLE).map_err(|e| {
-        format!(
-            "Не удалось запустить CLI {} без прав администратора (проверьте explorer.exe): {}",
-            safe_cli, e
-        )
-    })?;
-    Ok(safe_cli)
-}
-
 pub fn launch_antigravity_targets(
     launch_ag2: bool,
     launch_ide: bool,
@@ -918,6 +1307,7 @@ pub fn launch_antigravity_targets(
     ag2_path: Option<&str>,
     ide_path: Option<&str>,
     cli_path: Option<&str>,
+    proxy_port: Option<u16>,
 ) -> LaunchResult {
     let mut res = LaunchResult {
         launched: Vec::new(),
@@ -930,10 +1320,12 @@ pub fn launch_antigravity_targets(
     }
 
     let files = find_ag_files_with_paths(ag2_path, ide_path, cli_path);
+    let proxy_url = proxy_port.map(|p| format!("http://127.0.0.1:{}", p));
+    let proxy_ref = proxy_url.as_deref();
 
     if launch_ag2 {
         match files.ag2_client {
-            Some(ref p) => match spawn_gui_clean(p) {
+            Some(ref p) => match spawn_gui_with_proxy(p, proxy_ref) {
                 Ok(s) => res.launched.push(format!("Antigravity 2.0: {}", s)),
                 Err(e) => res.errors.push(e),
             },
@@ -950,7 +1342,7 @@ pub fn launch_antigravity_targets(
 
     if launch_ide {
         match files.ide_client {
-            Some(ref p) => match spawn_gui_clean(p) {
+            Some(ref p) => match spawn_gui_with_proxy(p, proxy_ref) {
                 Ok(s) => res.launched.push(format!("Antigravity IDE: {}", s)),
                 Err(e) => res.errors.push(e),
             },
@@ -970,7 +1362,7 @@ pub fn launch_antigravity_targets(
 
     if launch_cli {
         match files.cli_client {
-            Some(ref p) => match spawn_cli_clean(p) {
+            Some(ref p) => match spawn_cli_with_proxy(p, proxy_ref) {
                 Ok(s) => res.launched.push(format!("Antigravity CLI: {}", s)),
                 Err(e) => res.errors.push(e),
             },
@@ -985,6 +1377,103 @@ pub fn launch_antigravity_targets(
         }
     }
 
+    res
+}
+
+fn spawn_gui_with_proxy(client: &Path, proxy_url: Option<&str>) -> Result<String, String> {
+    let safe_path = validate_gui_safe_path(client)?;
+    let cmd = format!("\"{}\"", safe_path);
+    let user_dir = std::env::var("USERPROFILE")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let is_windows_apps = safe_path.to_lowercase().contains("\\windowsapps\\");
+    let work_dir = if is_windows_apps {
+        user_dir.as_deref()
+    } else {
+        client.parent()
+    };
+    spawn_unelevated_cmd_env(Some(client), &cmd, work_dir, 0, proxy_url).map_err(|e| {
+        format!(
+            "Не удалось запустить {} без прав администратора (проверьте explorer.exe): {}",
+            safe_path, e
+        )
+    })?;
+    Ok(safe_path)
+}
+
+fn spawn_cli_with_proxy(cli: &Path, proxy_url: Option<&str>) -> Result<String, String> {
+    let safe_cli = validate_cmd_safe_path(cli)?;
+    let comspec_path = system32_exe("cmd.exe");
+    let user_dir = std::env::var("USERPROFILE")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let work_dir = user_dir.as_deref().or_else(|| cli.parent());
+    let cmd = format!("\"{}\" /D /V:OFF /K \"\"{}\"\"", comspec_path.display(), safe_cli);
+    spawn_unelevated_cmd_env(Some(&comspec_path), &cmd, work_dir, CREATE_NEW_CONSOLE, proxy_url).map_err(|e| {
+        format!(
+            "Не удалось запустить CLI {} без прав администратора (проверьте explorer.exe): {}",
+            safe_cli, e
+        )
+    })?;
+    Ok(safe_cli)
+}
+
+pub fn launch_codex_targets(
+    launch_desktop: bool,
+    launch_cli: bool,
+    launch_ide: bool,
+    desktop_path: Option<&str>,
+    cli_path: Option<&str>,
+    ide_path: Option<&str>,
+    proxy_port: Option<u16>,
+) -> LaunchResult {
+    let mut res = LaunchResult {
+        launched: Vec::new(),
+        errors: Vec::new(),
+    };
+    if !launch_desktop && !launch_cli && !launch_ide {
+        res.errors.push("Сначала выберите клиент во вкладке «Codex»".into());
+        return res;
+    }
+    let files = find_codex_files_with_paths(desktop_path, cli_path, ide_path);
+    let proxy_url = proxy_port.map(|p| format!("http://127.0.0.1:{}", p));
+    let proxy_ref = proxy_url.as_deref();
+
+    if launch_desktop {
+        match files.desktop_client {
+            Some(ref p) => match spawn_gui_with_proxy(p, proxy_ref) {
+                Ok(s) => res.launched.push(format!("Codex Desktop: {}", s)),
+                Err(e) => res.errors.push(e),
+            },
+            None => res.errors.push(
+                "Codex Desktop (Codex.exe) не найден — укажите путь во вкладке «Codex»".into(),
+            ),
+        }
+    }
+    if launch_cli {
+        match files.cli_client {
+            Some(ref p) => match spawn_cli_with_proxy(p, proxy_ref) {
+                Ok(s) => res.launched.push(format!("Codex CLI: {}", s)),
+                Err(e) => res.errors.push(e),
+            },
+            None => res.errors.push(
+                "Codex CLI (codex.exe / codex.cmd) не найден — укажите путь во вкладке «Codex»".into(),
+            ),
+        }
+    }
+    if launch_ide {
+        match files.ide_client {
+            Some(ref p) => match spawn_gui_with_proxy(p, proxy_ref) {
+                Ok(s) => res.launched.push(format!("Codex IDE: {}", s)),
+                Err(e) => res.errors.push(e),
+            },
+            None => res.errors.push(
+                "VS Code / Cursor не найден — укажите путь во вкладке «Codex»".into(),
+            ),
+        }
+    }
     res
 }
 

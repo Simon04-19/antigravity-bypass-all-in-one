@@ -71,6 +71,15 @@ pub const TARGET_DOMAINS: &[&str] = &[
     "geminiweb-pa.clients6.google.com",
     "alkalimakersuite-pa.clients6.google.com",
     "alkalimakersuiteapplets.pa.googleapis.com",
+    // OpenAI / Codex (transparently handles MSIX Codex Desktop & CLI even when HTTPS_PROXY is stripped)
+    "chatgpt.com",
+    ".chatgpt.com",
+    "openai.com",
+    ".openai.com",
+    "oaistatic.com",
+    ".oaistatic.com",
+    "oaiusercontent.com",
+    ".oaiusercontent.com",
 ];
 
 /// Verified SNI proxies that reliably proxy `www.googleapis.com` & `oauth2.googleapis.com` (prevents first-launch OAuth TLS timeout!).
@@ -133,7 +142,15 @@ fn is_ai_proxied_domain(qname: &str) -> bool {
             | "geminiweb-pa.clients6.google.com"
             | "alkalimakersuite-pa.clients6.google.com"
             | "alkalimakersuiteapplets.pa.googleapis.com"
+            | "chatgpt.com"
+            | "openai.com"
+            | "oaistatic.com"
+            | "oaiusercontent.com"
     ) || clean.ends_with(".antigravity.google")
+        || clean.ends_with(".chatgpt.com")
+        || clean.ends_with(".openai.com")
+        || clean.ends_with(".oaistatic.com")
+        || clean.ends_with(".oaiusercontent.com")
 }
 
 /// Google OAuth / profile endpoints prone to ISP DPI TLS drops on direct Google IPs.
@@ -2465,15 +2482,23 @@ pub async fn has_basic_internet() -> bool {
 }
 
 pub async fn probe_antigravity_endpoint() -> Option<u64> {
-    // Use a fresh non-pooled probe or shared client; fresh DNS resolution honors newly switched NRPT immediately.
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    probe_antigravity_endpoint_via(None).await
+}
+
+pub async fn probe_antigravity_endpoint_via(proxy_port: Option<u16>) -> Option<u64> {
+    // Use a fresh non-pooled probe so newly switched NRPT or local WARP proxy is honored immediately.
+    let mut builder = reqwest::Client::builder()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        .connect_timeout(Duration::from_millis(2600))
+        .connect_timeout(Duration::from_millis(2800))
         .timeout(Duration::from_secs(4))
-        .pool_max_idle_per_host(0)
-        .build()
-        .ok()?;
+        .pool_max_idle_per_host(0);
+    builder = if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{}", port)).ok()?;
+        builder.proxy(proxy).http1_only()
+    } else {
+        builder.no_proxy()
+    };
+    let client = builder.build().ok()?;
     let started = Instant::now();
     let res = client.get(format!("https://{}/", TEST_DOMAIN)).send().await.ok()?;
     let code = res.status().as_u16();
@@ -2484,16 +2509,55 @@ pub async fn probe_antigravity_endpoint() -> Option<u64> {
     }
 }
 
+/// Verifies that OpenAI / Codex API endpoint is reachable and not geo-blocked (HTTP 200/401 = OK, 403 = blocked).
+pub async fn probe_codex_endpoint(proxy_port: Option<u16>) -> Option<u64> {
+    let mut builder = reqwest::Client::builder()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .connect_timeout(Duration::from_millis(3200))
+        .timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(0);
+    builder = if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{}", port)).ok()?;
+        builder.proxy(proxy)
+    } else {
+        builder.no_proxy()
+    };
+    let client = builder.build().ok()?;
+    let started = Instant::now();
+    let res = client
+        .get("https://api.openai.com/v1/models")
+        .header(reqwest::header::USER_AGENT, "codex-cli")
+        .send()
+        .await
+        .ok()?;
+    let code = res.status().as_u16();
+    if matches!(code, 200..=299 | 401) {
+        Some(started.elapsed().as_millis() as u64)
+    } else {
+        None
+    }
+}
+
 /// Verifies that TLS handshake to `https://www.googleapis.com/oauth2/v2/userinfo` succeeds (HTTP 401/200).
 pub async fn probe_oauth_tls() -> Option<u64> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    probe_oauth_tls_via(None).await
+}
+
+pub async fn probe_oauth_tls_via(proxy_port: Option<u16>) -> Option<u64> {
+    let mut builder = reqwest::Client::builder()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        .connect_timeout(Duration::from_millis(2600))
+        .connect_timeout(Duration::from_millis(2800))
         .timeout(Duration::from_secs(4))
-        .pool_max_idle_per_host(0)
-        .build()
-        .ok()?;
+        .pool_max_idle_per_host(0);
+    builder = if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{}", port)).ok()?;
+        builder.proxy(proxy).http1_only()
+    } else {
+        builder.no_proxy()
+    };
+    let client = builder.build().ok()?;
     let started = Instant::now();
     let res = client.get(OAUTH_TEST_URL).send().await.ok()?;
     let code = res.status().as_u16();

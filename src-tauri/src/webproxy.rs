@@ -5,10 +5,11 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::os::windows::io::AsRawSocket;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -26,7 +27,7 @@ const REG_PREV_PAC_VALUE: &str = "LunaPatcherPrevPAC";
 const PAC_PATH: &str = "/lunapatcher.pac";
 const PREFERRED_PROXY_PORT: u16 = 18421;
 const MAX_CONCURRENT_CONNS: usize = 128;
-const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const WARP_ENDPOINTS: &[&str] = &["162.159.198.1", "162.159.198.2"];
 
@@ -94,8 +95,395 @@ extern "system" {
     ) -> i32;
 }
 
+#[repr(C)]
+struct TcpKeepalive {
+    onoff: u32,
+    keepalivetime: u32,
+    keepaliveinterval: u32,
+}
+
+#[link(name = "ws2_32")]
+extern "system" {
+    fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    fn WSAIoctl(
+        s: usize,
+        dw_io_control_code: u32,
+        lpv_in_buffer: *const c_void,
+        cb_in_buffer: u32,
+        lpv_out_buffer: *mut c_void,
+        cb_out_buffer: u32,
+        lpcb_bytes_returned: *mut u32,
+        lp_overlapped: *mut c_void,
+        lp_completion_routine: *mut c_void,
+    ) -> i32;
+}
+
+/// Enables TCP keepalive (30s idle, 10s interval) so long HTTP/2 SSE & WebSocket AI streams survive NAT/ISP drops.
+fn enable_tcp_keepalive(stream: &TcpStream) {
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_KEEPALIVE: i32 = 0x0008;
+    const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+    let raw = stream.as_raw_socket() as usize;
+    let on: u32 = 1;
+    let ka = TcpKeepalive {
+        onoff: 1,
+        keepalivetime: 30_000,
+        keepaliveinterval: 10_000,
+    };
+    let mut returned: u32 = 0;
+    unsafe {
+        let _ = setsockopt(raw, SOL_SOCKET, SO_KEEPALIVE, (&on as *const u32) as *const u8, 4);
+        let _ = WSAIoctl(
+            raw,
+            SIO_KEEPALIVE_VALS,
+            (&ka as *const TcpKeepalive) as *const c_void,
+            std::mem::size_of::<TcpKeepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomProxyKind {
+    Http,
+    Socks5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomProxy {
+    pub kind: CustomProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub auth: Option<(String, String)>,
+}
+
+impl CustomProxy {
+    pub fn display_label(&self) -> String {
+        let proto = match self.kind {
+            CustomProxyKind::Http => "HTTP",
+            CustomProxyKind::Socks5 => "SOCKS5",
+        };
+        format!("{} {}:{}", proto, self.host, self.port)
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Strict DNS hostname / IPv4 literal check (blocks CR/LF/whitespace/header injection in CONNECT requests).
+fn is_valid_hostname(host: &str) -> bool {
+    let b = host.as_bytes();
+    if b.is_empty() || b.len() > 253 || b[0] == b'.' || b[0] == b'-' || b[b.len() - 1] == b'.' || b[b.len() - 1] == b'-' {
+        return false;
+    }
+    let mut prev_dot = false;
+    for &c in b {
+        if c == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+        } else if c.is_ascii_alphanumeric() || c == b'-' {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates and parses an optional personal proxy (`socks5://[user:pass@]host:port` or `http://[user:pass@]host:port`).
+pub fn parse_custom_proxy(raw: &str) -> Result<CustomProxy, String> {
+    let clean = raw.trim();
+    if clean.is_empty() || clean.len() > 256 || clean.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Некорректный адрес прокси".into());
+    }
+    let parsed = reqwest::Url::parse(clean)
+        .map_err(|_| "Укажите прокси в формате socks5://host:port или http://host:port".to_string())?;
+    let kind = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "http" => CustomProxyKind::Http,
+        "socks5" | "socks5h" => CustomProxyKind::Socks5,
+        _ => return Err("Поддерживаются только протоколы socks5:// и http://".into()),
+    };
+    let Some(host) = parsed.host_str() else {
+        return Err("Укажите хост прокси-сервера".into());
+    };
+    let host_clean = host.trim_matches(['[', ']']).to_string();
+    if host_clean.is_empty() {
+        return Err("Укажите хост прокси-сервера".into());
+    }
+    let Some(port) = parsed.port() else {
+        return Err("Укажите порт прокси, например socks5://1.2.3.4:1080".into());
+    };
+    let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+        Some((
+            percent_decode(parsed.username()),
+            percent_decode(parsed.password().unwrap_or("")),
+        ))
+    } else {
+        None
+    };
+    Ok(CustomProxy {
+        kind,
+        host: host_clean,
+        port,
+        auth,
+    })
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Extracts the SNI hostname from a TLS 1.0–1.3 ClientHello record (bounds-checked, zero allocation on miss).
+pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
+    if buf.len() < 43 || buf[0] != 0x16 || buf[5] != 0x01 {
+        return None;
+    }
+    let mut pos = 5 + 4 + 2 + 32; // record(5) + handshake hdr(4) + legacy_version(2) + random(32)
+    if pos >= buf.len() {
+        return None;
+    }
+    let sid_len = buf[pos] as usize;
+    pos += 1 + sid_len;
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let cs_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+    pos += 2 + cs_len;
+    if pos >= buf.len() {
+        return None;
+    }
+    let comp_len = buf[pos] as usize;
+    pos += 1 + comp_len;
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let ext_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+    pos += 2;
+    let ext_end = (pos + ext_len).min(buf.len());
+    while pos + 4 <= ext_end {
+        let etype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let elen = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+        pos += 4;
+        if pos + elen > ext_end {
+            break;
+        }
+        if etype == 0x0000 && elen >= 5 {
+            let list_end = pos + elen;
+            let mut p = pos + 2; // skip server_name_list length
+            while p + 3 <= list_end {
+                let name_type = buf[p];
+                let name_len = u16::from_be_bytes([buf[p + 1], buf[p + 2]]) as usize;
+                p += 3;
+                if p + name_len > list_end {
+                    break;
+                }
+                if name_type == 0x00 {
+                    return std::str::from_utf8(&buf[p..p + name_len])
+                        .ok()
+                        .map(|s| s.to_ascii_lowercase())
+                        .filter(|s| is_valid_hostname(s));
+                }
+                p += name_len;
+            }
+        }
+        pos += elen;
+    }
+    None
+}
+
+async fn connect_via_custom_proxy(
+    proxy: &CustomProxy,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream, String> {
+    if !is_valid_hostname(target_host) {
+        return Err("Invalid target hostname".into());
+    }
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(4000),
+        TcpStream::connect((proxy.host.as_str(), proxy.port)),
+    )
+    .await
+    .map_err(|_| "Custom proxy connect timeout".to_string())?
+    .map_err(|e| format!("Custom proxy connect: {}", e))?;
+    let _ = stream.set_nodelay(true);
+    enable_tcp_keepalive(&stream);
+
+    match proxy.kind {
+        CustomProxyKind::Http => {
+            let auth_hdr = match &proxy.auth {
+                Some((u, p)) => format!(
+                    "Proxy-Authorization: Basic {}\r\n",
+                    base64_encode(format!("{}:{}", u, p).as_bytes())
+                ),
+                None => String::new(),
+            };
+            let req = format!(
+                "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n{}\r\n",
+                target_host, target_port, target_host, target_port, auth_hdr
+            );
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("HTTP proxy write: {}", e))?;
+            let mut resp = Vec::with_capacity(256);
+            let mut byte = [0u8; 1];
+            tokio::time::timeout(Duration::from_millis(4500), async {
+                while resp.len() < 4096 {
+                    let n = stream.read(&mut byte).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF"));
+                    }
+                    resp.push(byte[0]);
+                    if resp.ends_with(b"\r\n\r\n") {
+                        return Ok(());
+                    }
+                }
+                Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Header too large"))
+            })
+            .await
+            .map_err(|_| "HTTP proxy timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+            let head = String::from_utf8_lossy(&resp);
+            let first = head.lines().next().unwrap_or("");
+            if first.split_whitespace().nth(1) == Some("200") {
+                Ok(stream)
+            } else {
+                Err(format!("HTTP proxy rejected: {}", first))
+            }
+        }
+        CustomProxyKind::Socks5 => {
+            let methods: &[u8] = if proxy.auth.is_some() {
+                &[0x05, 0x02, 0x00, 0x02]
+            } else {
+                &[0x05, 0x01, 0x00]
+            };
+            stream.write_all(methods).await.map_err(|e| e.to_string())?;
+            let mut choice = [0u8; 2];
+            tokio::time::timeout(Duration::from_millis(4000), stream.read_exact(&mut choice))
+                .await
+                .map_err(|_| "SOCKS5 greeting timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            if choice[0] != 0x05 || choice[1] == 0xFF {
+                return Err("SOCKS5 auth method rejected".into());
+            }
+            if choice[1] == 0x02 {
+                let Some((ref u, ref p)) = proxy.auth else {
+                    return Err("SOCKS5 requires username/password".into());
+                };
+                if u.len() > 255 || p.len() > 255 {
+                    return Err("SOCKS5 credentials too long".into());
+                }
+                let mut auth_buf = Vec::with_capacity(3 + u.len() + p.len());
+                auth_buf.push(0x01);
+                auth_buf.push(u.len() as u8);
+                auth_buf.extend_from_slice(u.as_bytes());
+                auth_buf.push(p.len() as u8);
+                auth_buf.extend_from_slice(p.as_bytes());
+                stream.write_all(&auth_buf).await.map_err(|e| e.to_string())?;
+                let mut ares = [0u8; 2];
+                tokio::time::timeout(Duration::from_millis(4000), stream.read_exact(&mut ares))
+                    .await
+                    .map_err(|_| "SOCKS5 auth timeout".to_string())?
+                    .map_err(|e| e.to_string())?;
+                if ares[1] != 0x00 {
+                    return Err("SOCKS5 auth failed".into());
+                }
+            }
+            let hb = target_host.as_bytes();
+            if hb.is_empty() || hb.len() > 255 {
+                return Err("SOCKS5 invalid target host".into());
+            }
+            let mut req = Vec::with_capacity(7 + hb.len());
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+            req.extend_from_slice(hb);
+            req.extend_from_slice(&target_port.to_be_bytes());
+            stream.write_all(&req).await.map_err(|e| e.to_string())?;
+            let mut hdr = [0u8; 4];
+            tokio::time::timeout(Duration::from_millis(4500), stream.read_exact(&mut hdr))
+                .await
+                .map_err(|_| "SOCKS5 connect timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            if hdr[0] != 0x05 || hdr[1] != 0x00 {
+                return Err(format!("SOCKS5 connect failed (code {})", hdr[1]));
+            }
+            let skip = match hdr[3] {
+                0x01 => 6usize,
+                0x04 => 18usize,
+                0x03 => {
+                    let mut l = [0u8; 1];
+                    stream.read_exact(&mut l).await.map_err(|e| e.to_string())?;
+                    l[0] as usize + 2
+                }
+                _ => return Err("SOCKS5 unknown ATYP".into()),
+            };
+            let mut drain = vec![0u8; skip];
+            stream.read_exact(&mut drain).await.map_err(|e| e.to_string())?;
+            Ok(stream)
+        }
+    }
+}
+
+const ANTIGRAVITY_DOMAINS: &[&str] = &[
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "antigravity-pa.googleapis.com",
+    "autopush-cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "autopush-cloudcode-pa.sandbox.googleapis.com",
+    "aicode.googleapis.com",
+    "businessaicode.googleapis.com",
+    "agentaicode.googleapis.com",
+    "autopush-aicode.sandbox.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "jetski-webchannel.googleapis.com",
+    "www.googleapis.com",
+    "oauth2.googleapis.com",
+    "aisandbox-pa.googleapis.com",
+    "speech.googleapis.com",
+    "antigravity.google",
+    "antigravity.google.com",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DomainSlot {
+    Antigravity,
     Gemini,
     Notebook,
     Web,
@@ -109,6 +497,7 @@ pub struct RouteTarget {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WebProxyRoutes {
+    pub antigravity: Option<RouteTarget>,
     pub web: Option<RouteTarget>,
     pub gemini: Option<RouteTarget>,
     pub notebook: Option<RouteTarget>,
@@ -117,6 +506,7 @@ pub struct WebProxyRoutes {
 impl WebProxyRoutes {
     pub fn pick(&self, slot: DomainSlot) -> Option<RouteTarget> {
         match slot {
+            DomainSlot::Antigravity => self.antigravity.or(self.gemini).or(self.web),
             DomainSlot::Gemini => self.gemini.or(self.notebook).or(self.web),
             DomainSlot::Notebook => self.notebook.or(self.gemini).or(self.web),
             DomainSlot::Web => self.web.or(self.notebook).or(self.gemini),
@@ -124,11 +514,11 @@ impl WebProxyRoutes {
     }
 
     pub fn any_ready(&self) -> bool {
-        self.web.is_some() || self.gemini.is_some() || self.notebook.is_some()
+        self.antigravity.is_some() || self.web.is_some() || self.gemini.is_some() || self.notebook.is_some()
     }
 
     pub fn uses_warp(&self) -> bool {
-        [self.web, self.gemini, self.notebook]
+        [self.antigravity, self.web, self.gemini, self.notebook]
             .into_iter()
             .flatten()
             .any(|r| r.via_warp)
@@ -142,7 +532,8 @@ impl WebProxyRoutes {
             }
         };
         format!(
-            "Web: {} · Gemini: {} · NotebookLM: {}",
+            "AG: {} · Web: {} · Gemini: {} · NotebookLM: {}",
+            fmt(self.antigravity),
             fmt(self.web),
             fmt(self.gemini),
             fmt(self.notebook)
@@ -161,6 +552,9 @@ pub fn classify_web_ai_host(raw_host: &str) -> Option<DomainSlot> {
     let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         return None;
+    }
+    if ANTIGRAVITY_DOMAINS.iter().any(|&d| host_matches(&host, d)) {
+        return Some(DomainSlot::Antigravity);
     }
     if GEMINI_DOMAINS.iter().any(|&d| host_matches(&host, d)) {
         return Some(DomainSlot::Gemini);
@@ -466,10 +860,19 @@ impl Drop for UsqueChild {
 pub struct WebProxyHandle {
     pub proxy_port: u16,
     pub warp_port: Option<u16>,
+    pub ag_local_ip: Option<Ipv4Addr>,
     probe_secret: String,
     routes: Arc<StdRwLock<WebProxyRoutes>>,
+    ag_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
+    codex_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
+    custom_proxy: Arc<StdRwLock<Option<CustomProxy>>>,
+    warp_fail_streak: Arc<AtomicU32>,
+    ag_via_warp: Arc<AtomicBool>,
+    vpn_passthrough: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
+    ag_reset_tx: watch::Sender<u64>,
     task: Option<JoinHandle<()>>,
+    ag_task: Option<JoinHandle<()>>,
     usque: Arc<UsqueChild>,
     pac_cleaned: AtomicBool,
 }
@@ -485,6 +888,78 @@ impl WebProxyHandle {
         }
     }
 
+    pub fn ag_pool(&self) -> Vec<RouteTarget> {
+        self.ag_pool.read().ok().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_ag_pool(&self, pool: Vec<RouteTarget>) {
+        if let Some(&first) = pool.first() {
+            if let Ok(mut r) = self.routes.write() {
+                r.antigravity = Some(first);
+            }
+        }
+        if let Ok(mut g) = self.ag_pool.write() {
+            *g = pool;
+        }
+    }
+
+    pub fn codex_pool(&self) -> Vec<RouteTarget> {
+        self.codex_pool.read().ok().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_codex_pool(&self, pool: Vec<RouteTarget>) {
+        if let Ok(mut g) = self.codex_pool.write() {
+            *g = pool;
+        }
+    }
+
+    pub fn set_custom_proxy(&self, cp: Option<CustomProxy>) {
+        if let Ok(mut g) = self.custom_proxy.write() {
+            *g = cp;
+        }
+    }
+
+    pub fn custom_proxy(&self) -> Option<CustomProxy> {
+        self.custom_proxy.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn warp_fail_streak(&self) -> u32 {
+        self.warp_fail_streak.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_warp_fail_streak(&self) {
+        self.warp_fail_streak.store(0, Ordering::Relaxed);
+    }
+
+    pub fn set_ag_via_warp(&self, enabled: bool) {
+        self.ag_via_warp.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Drops active transparent `127.0.0.56:443` Antigravity tunnels cleanly without touching `127.0.0.1` IPC.
+    pub fn reset_ag_tunnels(&self) {
+        let next = self.ag_reset_tx.borrow().wrapping_add(1);
+        let _ = self.ag_reset_tx.send(next);
+    }
+
+    pub fn is_vpn_passthrough(&self) -> bool {
+        self.vpn_passthrough.load(Ordering::SeqCst)
+    }
+
+    /// Switches to VPN direct-passthrough mode: stops `usque` and removes system PAC while keeping the local
+    /// `127.0.0.1:<port>` listener alive so already-running Codex processes seamlessly use VPN.
+    pub async fn enter_vpn_passthrough(&self) {
+        self.vpn_passthrough.store(true, Ordering::SeqCst);
+        self.ag_via_warp.store(false, Ordering::SeqCst);
+        self.reset_ag_tunnels();
+        let u = self.usque.clone();
+        self.pac_cleaned.store(true, Ordering::SeqCst);
+        let _ = tokio::task::spawn_blocking(move || {
+            u.kill();
+            remove_system_pac();
+        })
+        .await;
+    }
+
     pub fn probe_secret(&self) -> &str {
         &self.probe_secret
     }
@@ -493,12 +968,22 @@ impl WebProxyHandle {
         self.pac_cleaned.store(false, Ordering::SeqCst);
     }
 
+    pub fn take_pac_active(&self) -> bool {
+        !self.pac_cleaned.swap(true, Ordering::SeqCst)
+    }
+
     /// Returns `true` when WARP is not active or its `usque.exe` child process is still running.
     pub fn is_warp_alive(&self) -> bool {
+        if self.vpn_passthrough.load(Ordering::SeqCst) {
+            return true;
+        }
         self.warp_port.is_none() || self.usque.is_alive()
     }
 
     pub fn mode_label(&self) -> &'static str {
+        if self.custom_proxy().is_some() {
+            return "Свой прокси + PAC";
+        }
         let r = self.routes();
         if r.uses_warp() {
             "WARP MASQUE + PAC"
@@ -513,9 +998,16 @@ impl WebProxyHandle {
 
     pub async fn stop(mut self) {
         let _ = self.shutdown_tx.send(true);
+        self.reset_ag_tunnels();
         if let Some(h) = self.task.take() {
             let ah = h.abort_handle();
             if tokio::time::timeout(Duration::from_millis(350), h).await.is_err() {
+                ah.abort();
+            }
+        }
+        if let Some(h) = self.ag_task.take() {
+            let ah = h.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(250), h).await.is_err() {
                 ah.abort();
             }
         }
@@ -533,6 +1025,9 @@ impl Drop for WebProxyHandle {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(h) = self.task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.ag_task.take() {
             h.abort();
         }
         self.usque.kill();
@@ -581,6 +1076,57 @@ fn is_public_unicast_v4(ip: Ipv4Addr) -> bool {
         && !cgnat
 }
 
+fn is_public_unicast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_unicast_v4(v4),
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && v6.to_ipv4_mapped().map(is_public_unicast_v4).unwrap_or(true)
+        }
+    }
+}
+
+/// Resolves and connects directly to a non-AI public host (strictly blocking loopback/private IPs against SSRF)
+/// so Codex CLI / Desktop / IDE using `HTTPS_PROXY=http://127.0.0.1:<port>` can still reach GitHub/npm/PyPI directly.
+async fn connect_direct_public(host: &str, port: u16) -> Result<TcpStream, &'static str> {
+    let addrs = tokio::time::timeout(
+        Duration::from_millis(3000),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "504")?
+    .map_err(|_| "502")?;
+
+    let mut had_any = false;
+    let mut public_addrs: Vec<SocketAddr> = Vec::new();
+    for a in addrs {
+        had_any = true;
+        if is_public_unicast_ip(a.ip()) {
+            public_addrs.push(a);
+        }
+    }
+    if had_any && public_addrs.is_empty() {
+        return Err("403");
+    }
+    // Prefer IPv4 first to avoid broken ISP IPv6 stalls.
+    public_addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    for addr in public_addrs.into_iter().take(3) {
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            Duration::from_millis(3200),
+            TcpStream::connect(addr),
+        )
+        .await
+        {
+            return Ok(stream);
+        }
+    }
+    Err("502")
+}
+
 fn ct_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
@@ -625,7 +1171,38 @@ fn parse_probe_override(headers: &str, secret: &str) -> Option<RouteTarget> {
     None
 }
 
+fn is_direct_warp_google_host(host: &str) -> bool {
+    matches!(
+        host,
+        "www.googleapis.com"
+            | "oauth2.googleapis.com"
+            | "jetski-webchannel.googleapis.com"
+            | "speech.googleapis.com"
+    )
+}
+
+/// Non-geo-blocked OpenAI static CDN hosts (JS bundles/images for Codex Desktop) routed directly via WARP (~40ms).
+fn is_direct_warp_cdn_host(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host_matches(&clean, "oaistatic.com") || host_matches(&clean, "oaiusercontent.com")
+}
+
+/// Geo-sensitive OpenAI / Codex hosts that benefit from a dedicated lowest-TTFB 3-node hot pool.
+fn is_openai_codex_host(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host_matches(&clean, "chatgpt.com")
+        || host_matches(&clean, "openai.com")
+        || host_matches(&clean, "sora.com")
+}
+
 async fn connect_via_warp(warp_port: u16, target_ip: Ipv4Addr, target_port: u16) -> Result<TcpStream, String> {
+    connect_via_warp_host(warp_port, &target_ip.to_string(), target_port).await
+}
+
+async fn connect_via_warp_host(warp_port: u16, target_host: &str, target_port: u16) -> Result<TcpStream, String> {
+    if !is_valid_hostname(target_host) {
+        return Err("Invalid WARP target hostname".into());
+    }
     let mut stream = tokio::time::timeout(
         Duration::from_millis(2500),
         TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), warp_port)),
@@ -637,7 +1214,7 @@ async fn connect_via_warp(warp_port: u16, target_ip: Ipv4Addr, target_port: u16)
 
     let req = format!(
         "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
-        target_ip, target_port, target_ip, target_port
+        target_host, target_port, target_host, target_port
     );
     stream
         .write_all(req.as_bytes())
@@ -745,12 +1322,18 @@ async fn handle_proxy_client(
     mut client: TcpStream,
     pac_body: Arc<String>,
     routes: Arc<StdRwLock<WebProxyRoutes>>,
+    codex_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
+    custom_proxy: Arc<StdRwLock<Option<CustomProxy>>>,
+    warp_fail_streak: Arc<AtomicU32>,
+    ag_via_warp: Arc<AtomicBool>,
+    vpn_passthrough: Arc<AtomicBool>,
     warp_port: Option<u16>,
     probe_secret: Arc<String>,
     tunnel_sem: Arc<Semaphore>,
     stop_rx: watch::Receiver<bool>,
 ) {
     let _ = client.set_nodelay(true);
+    enable_tcp_keepalive(&client);
     let mut head_buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
 
@@ -817,13 +1400,6 @@ async fn handle_proxy_client(
             .await;
         return;
     }
-    let Some(slot) = classify_web_ai_host(host) else {
-        let _ = client
-            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-            .await;
-        return;
-    };
-
     let Ok(_tunnel_permit) = tunnel_sem.try_acquire_owned() else {
         let _ = client
             .write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
@@ -831,48 +1407,202 @@ async fn handle_proxy_client(
         return;
     };
 
-    let route_opt = parse_probe_override(&head_str, &probe_secret)
-        .or_else(|| routes.read().ok().and_then(|g| g.pick(slot)));
+    let probe_override = parse_probe_override(&head_str, &probe_secret);
+    let slot_opt = classify_web_ai_host(host);
+    let should_passthrough = probe_override.is_none()
+        && (vpn_passthrough.load(Ordering::Relaxed)
+            || match slot_opt {
+                None => true,
+                Some(DomainSlot::Antigravity) => !ag_via_warp.load(Ordering::Relaxed),
+                _ => false,
+            });
 
-    let Some(route) = route_opt else {
+    if should_passthrough {
+        // Non-AI host, VPN passthrough, or Antigravity in Smart DNS mode: direct passthrough to public IPs only.
+        let upstream = match connect_direct_public(host, port).await {
+            Ok(s) => s,
+            Err("403") => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
+            Err(_) => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
+        };
+        let _ = upstream.set_nodelay(true);
+        if client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let leftover = &head_buf[header_end..];
+        let mut upstream = upstream;
+        if !leftover.is_empty() && upstream.write_all(leftover).await.is_err() {
+            return;
+        }
+        relay_with_idle_timeout(client, upstream, stop_rx).await;
+        return;
+    }
+
+    let Some(slot) = slot_opt else {
         let _ = client
-            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
             .await;
         return;
     };
 
-    let mut used_direct_split = false;
-    let upstream_res = if route.via_warp {
+    // Personal custom proxy takes priority for Web-AI / Codex hosts (when no internal probe override is active).
+    if probe_override.is_none() {
+        if let Some(cp) = custom_proxy.read().ok().and_then(|g| g.clone()) {
+            let Ok(mut upstream) = connect_via_custom_proxy(&cp, host, port).await else {
+                let _ = client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            };
+            if client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let leftover = &head_buf[header_end..];
+            if !leftover.is_empty() && upstream.write_all(leftover).await.is_err() {
+                return;
+            }
+            relay_with_idle_timeout(client, upstream, stop_rx).await;
+            return;
+        }
+    }
+
+    // Fast path for non-geo-blocked OpenAI static CDN assets (`oaistatic.com`, `oaiusercontent.com`):
+    // skip the extra SNI-proxy hop and go straight via WARP MASQUE (~40ms Cloudflare CDN!).
+    if probe_override.is_none() && is_direct_warp_cdn_host(host) {
         if let Some(wp) = warp_port {
-            connect_via_warp(wp, route.ip, port).await
+            if let Ok(mut upstream) = connect_via_warp_host(wp, host, port).await {
+                warp_fail_streak.store(0, Ordering::Relaxed);
+                let _ = upstream.set_nodelay(true);
+                enable_tcp_keepalive(&upstream);
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let leftover = &head_buf[header_end..];
+                if !leftover.is_empty() && upstream.write_all(leftover).await.is_err() {
+                    return;
+                }
+                relay_with_idle_timeout(client, upstream, stop_rx).await;
+                return;
+            }
+        }
+    }
+
+    // Build candidate list: dedicated fastest-TTFB 3-node pool for OpenAI/Codex, single slot route otherwise.
+    let mut candidates: Vec<RouteTarget> = Vec::with_capacity(3);
+    let is_codex_req = probe_override.is_none() && is_openai_codex_host(host);
+    if let Some(ov) = probe_override {
+        candidates.push(ov);
+    } else {
+        if is_codex_req {
+            if let Ok(g) = codex_pool.read() {
+                candidates.extend(g.iter().copied().take(3));
+            }
+        }
+        if candidates.is_empty() {
+            if let Some(r) = routes.read().ok().and_then(|g| g.pick(slot)) {
+                candidates.push(r);
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        let _ = client
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+
+    let mut used_direct_split = false;
+    let mut connected_stream: Option<TcpStream> = None;
+    let mut winning_idx: Option<usize> = None;
+
+    for (idx, route) in candidates.iter().copied().enumerate() {
+        let res = if route.via_warp {
+            if let Some(wp) = warp_port {
+                match connect_via_warp(wp, route.ip, port).await {
+                    Ok(s) => {
+                        warp_fail_streak.store(0, Ordering::Relaxed);
+                        used_direct_split = false;
+                        Ok(s)
+                    }
+                    Err(e) => {
+                        if probe_override.is_none() {
+                            warp_fail_streak.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e)
+                    }
+                }
+            } else {
+                used_direct_split = true;
+                tokio::time::timeout(
+                    Duration::from_millis(3000),
+                    TcpStream::connect(SocketAddr::new(IpAddr::V4(route.ip), port)),
+                )
+                .await
+                .map_err(|_| "Direct SNI timeout".to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()))
+            }
         } else {
             used_direct_split = true;
             tokio::time::timeout(
-                Duration::from_millis(3200),
+                Duration::from_millis(3000),
                 TcpStream::connect(SocketAddr::new(IpAddr::V4(route.ip), port)),
             )
             .await
             .map_err(|_| "Direct SNI timeout".to_string())
             .and_then(|r| r.map_err(|e| e.to_string()))
+        };
+        if let Ok(s) = res {
+            connected_stream = Some(s);
+            winning_idx = Some(idx);
+            break;
         }
-    } else {
-        used_direct_split = true;
-        tokio::time::timeout(
-            Duration::from_millis(3200),
-            TcpStream::connect(SocketAddr::new(IpAddr::V4(route.ip), port)),
-        )
-        .await
-        .map_err(|_| "Direct SNI timeout".to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()))
-    };
+    }
 
-    let Ok(mut upstream) = upstream_res else {
+    if is_codex_req {
+        if let Some(win_i) = winning_idx {
+            if win_i > 0 {
+                if let Some(&winner) = candidates.get(win_i) {
+                    if let Ok(mut pool_w) = codex_pool.write() {
+                        if let Some(pos) = pool_w.iter().position(|r| *r == winner) {
+                            let item = pool_w.remove(pos);
+                            pool_w.insert(0, item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(mut upstream) = connected_stream else {
         let _ = client
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
             .await;
         return;
     };
     let _ = upstream.set_nodelay(true);
+    enable_tcp_keepalive(&upstream);
 
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -952,6 +1682,524 @@ async fn probe_target_via_local_proxy(
         .ok()?;
     let (ok, _, _) = classify_web_ai_response(resp).await;
     ok.then_some(started.elapsed().as_millis() as u64)
+}
+
+/// Verifies an Antigravity route end-to-end with real HTTP/2 + TLS 1.3 through our local proxy:
+/// 1) `daily-cloudcode-pa.googleapis.com` returns 200..=299 / 401 / 404
+/// 2) `generativelanguage.googleapis.com` passes Google non-RU region eligibility (`API_KEY_INVALID`, NOT geo-blocked)
+/// 3) `aicode.googleapis.com` is proxied and not geo-rejected (`Detected location: RU`).
+pub async fn probe_antigravity_node_health(
+    proxy_port: u16,
+    probe_secret: &str,
+    target: RouteTarget,
+) -> Option<u64> {
+    let sem = Arc::new(Semaphore::new(1));
+    probe_antigravity_via_local_proxy(proxy_port, probe_secret, target, sem).await
+}
+
+async fn probe_antigravity_via_local_proxy(
+    proxy_port: u16,
+    probe_secret: &str,
+    target: RouteTarget,
+    sem: Arc<Semaphore>,
+) -> Option<u64> {
+    let _permit = sem.acquire_owned().await.ok()?;
+    let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{}", proxy_port))
+        .ok()?
+        .basic_auth(
+            &format!("{}|{}", probe_secret, target.ip),
+            if target.via_warp { "warp" } else { "direct" },
+        );
+    // Test real HTTP/2 (ALPN h2) matching `language_server.exe` streaming requests so h2-broken nodes are filtered out.
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(4500))
+        .timeout(Duration::from_millis(6500))
+        .pool_max_idle_per_host(0)
+        .build()
+        .ok()?;
+    let started = Instant::now();
+    let api_resp = client
+        .get("https://daily-cloudcode-pa.googleapis.com/")
+        .send()
+        .await
+        .ok()?;
+    if !matches!(api_resp.status().as_u16(), 200..=299 | 401 | 404) {
+        return None;
+    }
+    let geo_resp = client
+        .get("https://generativelanguage.googleapis.com/v1beta/models?key=LUNAPATCHER_GEO_CHECK")
+        .send()
+        .await
+        .ok()?;
+    let body = geo_resp.text().await.ok()?;
+    if body.contains("User location is not supported") || body.contains("FAILED_PRECONDITION") {
+        return None;
+    }
+    if !(body.contains("API_KEY_INVALID") || body.contains("INVALID_ARGUMENT")) {
+        return None;
+    }
+    // Also verify `aicode.googleapis.com` is proxied and not geo-rejected (prevents 403 Detected location: RU).
+    if let Ok(ai_resp) = client.get("https://aicode.googleapis.com/").send().await {
+        let code = ai_resp.status().as_u16();
+        let ai_body = ai_resp.text().await.unwrap_or_default();
+        if ai_body.contains("Detected location: RU")
+            || ai_body.contains("LOCATION_NOT_ELIGIBLE")
+            || ai_body.contains("location is not eligible")
+        {
+            return None;
+        }
+        if !matches!(code, 200..=299 | 401 | 404) {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    Some(started.elapsed().as_millis() as u64)
+}
+
+async fn write_initial_tls(upstream: &mut TcpStream, hello: &[u8], split: bool) -> bool {
+    if split && hello.len() >= 6 && hello[0] == 0x16 {
+        if upstream.write_all(&hello[..2]).await.is_err() {
+            return false;
+        }
+        let _ = upstream.flush().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        upstream.write_all(&hello[2..]).await.is_ok()
+    } else {
+        upstream.write_all(hello).await.is_ok()
+    }
+}
+
+/// Transparent local TCP-443 forwarder (`127.0.0.56:443`) for Antigravity over WARP MASQUE or personal proxy:
+/// - Reads the initial TLS ClientHello once so we can either extract SNI (for personal HTTP/SOCKS5 proxy)
+///   OR perform instant in-socket failover across up to 3 hot WARP backup nodes (zero dropped requests on node hiccup!).
+async fn handle_transparent_ag_client(
+    mut client: TcpStream,
+    routes: Arc<StdRwLock<WebProxyRoutes>>,
+    ag_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
+    codex_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
+    custom_proxy: Arc<StdRwLock<Option<CustomProxy>>>,
+    warp_fail_streak: Arc<AtomicU32>,
+    vpn_passthrough: Arc<AtomicBool>,
+    warp_port: Option<u16>,
+    tunnel_sem: Arc<Semaphore>,
+    mut stop_rx: watch::Receiver<bool>,
+    mut reset_rx: watch::Receiver<u64>,
+) {
+    let _ = client.set_nodelay(true);
+    enable_tcp_keepalive(&client);
+    // Mark current reset generation as seen so only FUTURE `reset_ag_tunnels()` calls close this tunnel!
+    let _ = *reset_rx.borrow_and_update();
+    let Ok(_permit) = tunnel_sem.try_acquire_owned() else {
+        return;
+    };
+
+    // Read initial TLS ClientHello first so we have SNI (for custom proxy) AND can retry backup nodes seamlessly.
+    let mut hello_buf = [0u8; 4096];
+    let hello_len = match tokio::time::timeout(Duration::from_secs(5), client.read(&mut hello_buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return,
+    };
+    let hello = &hello_buf[..hello_len];
+
+    let mut upstream_opt: Option<(TcpStream, bool)> = None;
+    let sni_opt = extract_tls_sni(hello);
+
+    // Path 0: VPN active — pass directly to public target over system VPN instead of dead `usque`/SNI pool.
+    if vpn_passthrough.load(Ordering::Relaxed) {
+        if let Some(ref sni) = sni_opt {
+            if let Ok(s) = connect_direct_public(sni, 443).await {
+                upstream_opt = Some((s, false));
+            }
+        }
+        if upstream_opt.is_none() {
+            return;
+        }
+    }
+
+    // Path A: User-configured personal HTTP/SOCKS5 proxy (routed by extracted TLS SNI hostname).
+    if upstream_opt.is_none() {
+        if let Some(cp) = custom_proxy.read().ok().and_then(|g| g.clone()) {
+            if let Some(ref sni) = sni_opt {
+                if let Ok(s) = connect_via_custom_proxy(&cp, sni, 443).await {
+                    upstream_opt = Some((s, false));
+                }
+            }
+        }
+    }
+
+    // Path A2: Non-geo-blocked Google OAuth / WebChannel & OpenAI static CDN hosts go straight through WARP MASQUE
+    // by hostname (avoids SNI proxies that don't whitelist `www.googleapis.com` and skips extra hop for CDN assets).
+    if upstream_opt.is_none() {
+        if let (Some(wp), Some(ref sni)) = (warp_port, &sni_opt) {
+            if is_direct_warp_google_host(sni) || is_direct_warp_cdn_host(sni) {
+                match connect_via_warp_host(wp, sni, 443).await {
+                    Ok(s) => {
+                        warp_fail_streak.store(0, Ordering::Relaxed);
+                        upstream_opt = Some((s, false));
+                    }
+                    Err(_) => {
+                        warp_fail_streak.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    // Path B: Hot pool of up to 3 verified nodes with instant in-socket failover
+    // (`codex_pool` for OpenAI/Codex SNI, `ag_pool` for Antigravity/Google SNI).
+    if upstream_opt.is_none() {
+        let is_codex_sni = sni_opt.as_deref().map(is_openai_codex_host).unwrap_or(false);
+        let candidates: Vec<RouteTarget> = if is_codex_sni {
+            let mut c = codex_pool.read().ok().map(|g| g.clone()).unwrap_or_default();
+            if c.is_empty() {
+                if let Some(w) = routes.read().ok().and_then(|g| g.pick(DomainSlot::Web)) {
+                    c.push(w);
+                }
+            }
+            if c.is_empty() {
+                c = ag_pool.read().ok().map(|g| g.clone()).unwrap_or_default();
+            }
+            c
+        } else {
+            let mut c = ag_pool.read().ok().map(|g| g.clone()).unwrap_or_default();
+            if c.is_empty() {
+                if let Some(fallback) = routes.read().ok().and_then(|g| g.pick(DomainSlot::Antigravity)) {
+                    c.push(fallback);
+                }
+            }
+            c
+        };
+
+        let mut winning_idx: Option<usize> = None;
+        for (idx, target) in candidates.iter().copied().take(3).enumerate() {
+            if target.via_warp {
+                if let Some(wp) = warp_port {
+                    match connect_via_warp(wp, target.ip, 443).await {
+                        Ok(s) => {
+                            warp_fail_streak.store(0, Ordering::Relaxed);
+                            upstream_opt = Some((s, false));
+                            winning_idx = Some(idx);
+                            break;
+                        }
+                        Err(_) => {
+                            warp_fail_streak.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Ok(Ok(s)) = tokio::time::timeout(
+                Duration::from_millis(3000),
+                TcpStream::connect(SocketAddr::new(IpAddr::V4(target.ip), 443)),
+            )
+            .await
+            {
+                upstream_opt = Some((s, true));
+                winning_idx = Some(idx);
+                break;
+            }
+        }
+
+        // Last-resort instant in-socket fallback: if `usque` stalled after sleep, try direct ClientHello-split
+        // to the top candidate so THIS request still succeeds while watchdog restarts `usque` in the background!
+        if upstream_opt.is_none() {
+            if let Some(first) = candidates.first().copied() {
+                if let Ok(Ok(s)) = tokio::time::timeout(
+                    Duration::from_millis(3000),
+                    TcpStream::connect(SocketAddr::new(IpAddr::V4(first.ip), 443)),
+                )
+                .await
+                {
+                    upstream_opt = Some((s, true));
+                }
+            }
+        }
+
+        // Promote a working backup node to index 0 so subsequent requests hit it immediately!
+        if let Some(win_i) = winning_idx {
+            if win_i > 0 {
+                if let Some(&winner) = candidates.get(win_i) {
+                    let target_pool = if is_codex_sni { &codex_pool } else { &ag_pool };
+                    if let Ok(mut pool_w) = target_pool.write() {
+                        if let Some(pos) = pool_w.iter().position(|r| *r == winner) {
+                            let item = pool_w.remove(pos);
+                            pool_w.insert(0, item);
+                        }
+                    }
+                    if !is_codex_sni {
+                        if let Ok(mut r_w) = routes.write() {
+                            r_w.antigravity = Some(winner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((mut upstream, used_direct_split)) = upstream_opt else {
+        return;
+    };
+    let _ = upstream.set_nodelay(true);
+    enable_tcp_keepalive(&upstream);
+
+    if !write_initial_tls(&mut upstream, hello, used_direct_split).await {
+        return;
+    }
+
+    let mut c2u = [0u8; 16384];
+    let mut u2c = [0u8; 16384];
+    let mut client_eof = false;
+    let mut upstream_eof = false;
+    let idle = tokio::time::sleep(TUNNEL_IDLE_TIMEOUT);
+    tokio::pin!(idle);
+
+    loop {
+        if *stop_rx.borrow() || (client_eof && upstream_eof) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = reset_rx.changed() => break,
+            _ = &mut idle => break,
+            res = client.read(&mut c2u), if !client_eof => {
+                match res {
+                    Ok(0) => {
+                        client_eof = true;
+                        let _ = upstream.shutdown().await;
+                    }
+                    Ok(n) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + TUNNEL_IDLE_TIMEOUT);
+                        if upstream.write_all(&c2u[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            res = upstream.read(&mut u2c), if !upstream_eof => {
+                match res {
+                    Ok(0) => {
+                        upstream_eof = true;
+                        let _ = client.shutdown().await;
+                    }
+                    Ok(n) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + TUNNEL_IDLE_TIMEOUT);
+                        if client.write_all(&u2c[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn race_antigravity_pool(
+    proxy_port: u16,
+    probe_secret: String,
+    candidates: Vec<RouteTarget>,
+    sem: Arc<Semaphore>,
+    max_winners: usize,
+) -> Vec<RouteTarget> {
+    if candidates.is_empty() || max_winners == 0 {
+        return Vec::new();
+    }
+    let mut set = JoinSet::new();
+    for target in candidates {
+        let sec = probe_secret.clone();
+        let sem_c = sem.clone();
+        set.spawn(async move {
+            probe_antigravity_via_local_proxy(proxy_port, &sec, target, sem_c)
+                .await
+                .map(|ms| (ms, target))
+        });
+    }
+    let mut winners: Vec<(u64, RouteTarget)> = Vec::new();
+    let mut first_win_deadline: Option<tokio::time::Instant> = None;
+    let hard_deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+
+    loop {
+        let deadline = first_win_deadline.map(|d| d.min(hard_deadline)).unwrap_or(hard_deadline);
+        let next = tokio::select! {
+            r = set.join_next() => r,
+            _ = tokio::time::sleep_until(deadline) => None,
+        };
+        let Some(res) = next else { break };
+        if let Ok(Some((ms, win))) = res {
+            winners.push((ms, win));
+            if winners.len() >= max_winners {
+                break;
+            }
+            if first_win_deadline.is_none() {
+                // Wait up to 900ms after first winner to collect 2 backup nodes without delaying startup!
+                first_win_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(900));
+            }
+        }
+    }
+    set.abort_all();
+    winners.sort_by_key(|(ms, _)| *ms);
+    winners.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Probes up to 3 fastest Google-geo + HTTP/2 verified Antigravity routes (WARP MASQUE first, Direct ClientHello-split fallback).
+pub async fn probe_antigravity_pool(
+    proxy_port: u16,
+    probe_secret: &str,
+    warp_available: bool,
+    preferred_ip: Option<Ipv4Addr>,
+    banned: &HashSet<Ipv4Addr>,
+) -> Vec<RouteTarget> {
+    let mut ips: Vec<Ipv4Addr> = Vec::new();
+    if let Some(p) = preferred_ip {
+        ips.push(p);
+    }
+    for &s in PROXY_POOL_IPS {
+        if let Ok(ip) = s.parse::<Ipv4Addr>() {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    let fresh: Vec<Ipv4Addr> = ips.iter().copied().filter(|ip| !banned.contains(ip)).collect();
+    let base_ips = if fresh.is_empty() { ips } else { fresh };
+    let sec = probe_secret.to_string();
+    let sem = Arc::new(Semaphore::new(6));
+
+    if warp_available {
+        let warp_cands: Vec<RouteTarget> = base_ips
+            .iter()
+            .copied()
+            .map(|ip| RouteTarget { ip, via_warp: true })
+            .collect();
+        let pool = race_antigravity_pool(proxy_port, sec.clone(), warp_cands, sem.clone(), 3).await;
+        if !pool.is_empty() {
+            return pool;
+        }
+    }
+    let direct_cands: Vec<RouteTarget> = base_ips
+        .iter()
+        .copied()
+        .map(|ip| RouteTarget { ip, via_warp: false })
+        .collect();
+    race_antigravity_pool(proxy_port, sec, direct_cands, sem, 3).await
+}
+
+/// Probes an OpenAI/Codex node for real non-RU API eligibility (`api.openai.com/v1/models` -> 200/401) and returns TTFB ms.
+async fn probe_codex_via_local_proxy(
+    proxy_port: u16,
+    probe_secret: &str,
+    target: RouteTarget,
+    sem: Arc<Semaphore>,
+) -> Option<u64> {
+    let _permit = sem.acquire_owned().await.ok()?;
+    let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{}", proxy_port))
+        .ok()?
+        .basic_auth(
+            &format!("{}|{}", probe_secret, target.ip),
+            if target.via_warp { "warp" } else { "direct" },
+        );
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(3500))
+        .timeout(Duration::from_millis(5500))
+        .pool_max_idle_per_host(0)
+        .build()
+        .ok()?;
+    let started = Instant::now();
+    // Probe the actual Codex backend endpoint (`405 Method Not Allowed` or `401` = unblocked; `403` = WAF/geo blocked!).
+    let api = client
+        .get("https://chatgpt.com/backend-api/codex/responses")
+        .header(reqwest::header::USER_AGENT, "codex-cli")
+        .send()
+        .await
+        .ok()?;
+    if !matches!(api.status().as_u16(), 200..=299 | 401 | 405) {
+        return None;
+    }
+    Some(started.elapsed().as_millis() as u64)
+}
+
+/// Live 1-node health check for the active Codex WARP node (proactively detects OpenAI WAF 403 or stalls).
+pub async fn probe_codex_node_health(
+    proxy_port: u16,
+    probe_secret: &str,
+    target: RouteTarget,
+) -> Option<u64> {
+    let sem = Arc::new(Semaphore::new(1));
+    probe_codex_via_local_proxy(proxy_port, probe_secret, target, sem).await
+}
+
+/// Probes up to 3 fastest OpenAI/Codex routes sorted by real TTFB (independent of Copilot latency!).
+pub async fn probe_codex_pool(
+    proxy_port: u16,
+    probe_secret: &str,
+    warp_available: bool,
+) -> Vec<RouteTarget> {
+    let ips: Vec<Ipv4Addr> = PROXY_POOL_IPS
+        .iter()
+        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+        .collect();
+    let sem = Arc::new(Semaphore::new(6));
+
+    let run = |via_warp: bool| {
+        let ips_c = ips.clone();
+        let sec = probe_secret.to_string();
+        let sem_c = sem.clone();
+        async move {
+            let mut set = JoinSet::new();
+            for ip in ips_c {
+                let target = RouteTarget { ip, via_warp };
+                let s = sec.clone();
+                let sm = sem_c.clone();
+                set.spawn(async move {
+                    probe_codex_via_local_proxy(proxy_port, &s, target, sm)
+                        .await
+                        .map(|ms| (ms, target))
+                });
+            }
+            let mut wins: Vec<(u64, RouteTarget)> = Vec::new();
+            let mut first_deadline: Option<tokio::time::Instant> = None;
+            let hard = tokio::time::Instant::now() + Duration::from_secs(7);
+            loop {
+                let dl = first_deadline.map(|d| d.min(hard)).unwrap_or(hard);
+                let next = tokio::select! {
+                    r = set.join_next() => r,
+                    _ = tokio::time::sleep_until(dl) => None,
+                };
+                let Some(res) = next else { break };
+                if let Ok(Some((ms, win))) = res {
+                    wins.push((ms, win));
+                    if wins.len() >= 3 {
+                        break;
+                    }
+                    if first_deadline.is_none() {
+                        first_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(650));
+                    }
+                }
+            }
+            set.abort_all();
+            wins.sort_by_key(|(ms, _)| *ms);
+            wins.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+        }
+    };
+
+    if warp_available {
+        let w = run(true).await;
+        if !w.is_empty() {
+            return w;
+        }
+    }
+    run(false).await
 }
 
 async fn race_slot(
@@ -1216,12 +2464,84 @@ pub async fn start_web_proxy(
     let probe_secret = random_hex(32);
 
     let routes = Arc::new(StdRwLock::new(WebProxyRoutes::default()));
+    let ag_pool = Arc::new(StdRwLock::new(Vec::<RouteTarget>::new()));
+    let codex_pool = Arc::new(StdRwLock::new(Vec::<RouteTarget>::new()));
+    let custom_proxy = Arc::new(StdRwLock::new(None::<CustomProxy>));
+    let warp_fail_streak = Arc::new(AtomicU32::new(0));
+    let ag_via_warp = Arc::new(AtomicBool::new(false));
+    let vpn_passthrough = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, mut stop_rx) = watch::channel(false);
+    let (ag_reset_tx, ag_reset_rx) = watch::channel(0u64);
     let pac_body = Arc::new(build_pac_script(proxy_port));
     let routes_task = routes.clone();
+    let codex_pool_task = codex_pool.clone();
+    let cp_task = custom_proxy.clone();
+    let fail_task = warp_fail_streak.clone();
+    let ag_flag_task = ag_via_warp.clone();
+    let vpn_flag_task = vpn_passthrough.clone();
     let secret_arc = Arc::new(probe_secret.clone());
     let tunnel_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let accept_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS * 2));
+
+    // Bind dedicated local transparent TLS-443 forwarder (127.0.0.56..=59:443) for Antigravity over WARP MASQUE.
+    let mut ag_local_ip: Option<Ipv4Addr> = None;
+    let mut ag_listener_opt: Option<TcpListener> = None;
+    for oct in [56u8, 57, 58, 59] {
+        let cand_ip = Ipv4Addr::new(127, 0, 0, oct);
+        if let Ok(l) = TcpListener::bind(SocketAddr::new(IpAddr::V4(cand_ip), 443)).await {
+            ag_local_ip = Some(cand_ip);
+            ag_listener_opt = Some(l);
+            break;
+        }
+    }
+
+    let ag_task = ag_listener_opt.map(|ag_listener| {
+        let r_ag = routes.clone();
+        let pool_ag = ag_pool.clone();
+        let cpool_ag = codex_pool.clone();
+        let cp_ag = custom_proxy.clone();
+        let fail_ag = warp_fail_streak.clone();
+        let vpn_ag = vpn_passthrough.clone();
+        let sem_ag = tunnel_sem.clone();
+        let mut stop_ag = stop_rx.clone();
+        let reset_ag = ag_reset_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if *stop_ag.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop_ag.changed() => {
+                        if *stop_ag.borrow() {
+                            break;
+                        }
+                    }
+                    res = ag_listener.accept() => {
+                        let (stream, _) = match res {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                        };
+                        let r = r_ag.clone();
+                        let p = pool_ag.clone();
+                        let cpool = cpool_ag.clone();
+                        let cp = cp_ag.clone();
+                        let wf = fail_ag.clone();
+                        let vp = vpn_ag.clone();
+                        let t_sem = sem_ag.clone();
+                        let s_rx = stop_ag.clone();
+                        let rst_rx = reset_ag.clone();
+                        tokio::spawn(async move {
+                            handle_transparent_ag_client(stream, r, p, cpool, cp, wf, vp, warp_port, t_sem, s_rx, rst_rx).await;
+                        });
+                    }
+                }
+            }
+        })
+    });
 
     let task = tokio::spawn(async move {
         loop {
@@ -1246,46 +2566,102 @@ pub async fn start_web_proxy(
                     let Ok(permit) = accept_sem.clone().try_acquire_owned() else { continue };
                     let pac = pac_body.clone();
                     let r = routes_task.clone();
+                    let cpool = codex_pool_task.clone();
+                    let cp = cp_task.clone();
+                    let wf = fail_task.clone();
+                    let ag_f = ag_flag_task.clone();
+                    let vpn_f = vpn_flag_task.clone();
                     let sec = secret_arc.clone();
                     let t_sem = tunnel_sem.clone();
                     let client_stop = stop_rx.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        handle_proxy_client(stream, pac, r, warp_port, sec, t_sem, client_stop).await;
+                        handle_proxy_client(
+                            stream,
+                            pac,
+                            r,
+                            cpool,
+                            cp,
+                            wf,
+                            ag_f,
+                            vpn_f,
+                            warp_port,
+                            sec,
+                            t_sem,
+                            client_stop,
+                        )
+                        .await;
                     });
                 }
             }
         }
     });
 
-    // Construct handle BEFORE probing so cancelling `start_web_proxy` always cleans up `usque` + listener task!
+    // Construct handle BEFORE probing so cancelling `start_web_proxy` always cleans up `usque` + listener tasks!
     let handle = WebProxyHandle {
         proxy_port,
         warp_port,
+        ag_local_ip,
         probe_secret: probe_secret.clone(),
         routes: routes.clone(),
+        ag_pool: ag_pool.clone(),
+        codex_pool: codex_pool.clone(),
+        custom_proxy,
+        warp_fail_streak,
+        ag_via_warp,
+        vpn_passthrough,
         shutdown_tx,
+        ag_reset_tx,
         task: Some(task),
+        ag_task,
         usque,
         pac_cleaned: AtomicBool::new(true), // PAC not applied yet; sync_web_proxy marks false once applied.
     };
 
     let empty_ban = HashSet::new();
-    let initial_routes = tokio::time::timeout(
-        Duration::from_secs(20),
-        probe_web_proxy_routes(
-            proxy_port,
-            &probe_secret,
-            warp_port.is_some(),
-            preferred_ip,
-            &empty_ban,
-            (true, true, true),
-        ),
-    )
-    .await
-    .unwrap_or_default();
-
+    let (mut initial_routes, ag_winners, codex_winners) = tokio::join!(
+        async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                probe_web_proxy_routes(
+                    proxy_port,
+                    &probe_secret,
+                    warp_port.is_some(),
+                    preferred_ip,
+                    &empty_ban,
+                    (true, true, true),
+                ),
+            )
+            .await
+            .unwrap_or_default()
+        },
+        async {
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                probe_antigravity_pool(
+                    proxy_port,
+                    &probe_secret,
+                    warp_port.is_some(),
+                    preferred_ip,
+                    &empty_ban,
+                ),
+            )
+            .await
+            .unwrap_or_default()
+        },
+        async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                probe_codex_pool(proxy_port, &probe_secret, warp_port.is_some()),
+            )
+            .await
+            .unwrap_or_default()
+        }
+    );
+    initial_routes.antigravity = ag_winners.first().copied();
     handle.set_routes(initial_routes);
+    handle.set_ag_pool(ag_winners);
+    handle.set_codex_pool(codex_winners);
 
     let detail = if initial_routes.any_ready() {
         format!("{} · {}", warp_note, initial_routes.summary())
@@ -1301,12 +2677,23 @@ mod tests {
 
     #[test]
     fn host_classification_and_pac_work() {
+        assert_eq!(classify_web_ai_host("daily-cloudcode-pa.googleapis.com"), Some(DomainSlot::Antigravity));
+        assert_eq!(classify_web_ai_host("generativelanguage.googleapis.com"), Some(DomainSlot::Antigravity));
         assert_eq!(classify_web_ai_host("gemini.google.com"), Some(DomainSlot::Gemini));
         assert_eq!(classify_web_ai_host("aistudio.google.com"), Some(DomainSlot::Gemini));
         assert_eq!(classify_web_ai_host("notebooklm.google.com"), Some(DomainSlot::Notebook));
         assert_eq!(classify_web_ai_host("notebook.google.com"), Some(DomainSlot::Notebook));
         assert_eq!(classify_web_ai_host("chatgpt.com"), Some(DomainSlot::Web));
         assert_eq!(classify_web_ai_host("cdn.oaistatic.com"), Some(DomainSlot::Web));
+        assert!(is_direct_warp_google_host("www.googleapis.com"));
+        assert!(is_direct_warp_google_host("oauth2.googleapis.com"));
+        assert!(!is_direct_warp_google_host("daily-cloudcode-pa.googleapis.com"));
+        assert!(is_direct_warp_cdn_host("cdn.oaistatic.com"));
+        assert!(is_direct_warp_cdn_host("files.oaiusercontent.com"));
+        assert!(!is_direct_warp_cdn_host("api.openai.com"));
+        assert!(is_openai_codex_host("api.openai.com"));
+        assert!(is_openai_codex_host("chatgpt.com"));
+        assert!(!is_openai_codex_host("copilot.microsoft.com"));
         assert_eq!(classify_web_ai_host("accounts.google.com"), None);
         assert_eq!(classify_web_ai_host("evil.example.com"), None);
 
@@ -1329,5 +2716,49 @@ mod tests {
         let priv_hdr = "CONNECT gemini.google.com:443 HTTP/1.1\r\nProxy-Authorization: Basic czF8MTI3LjAuMC4xOmRpcmVjdA==\r\n\r\n";
         assert!(parse_probe_override(priv_hdr, "s1").is_none());
         assert!(!UsqueChild::new(None).is_alive());
+        assert!(!is_public_unicast_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_public_unicast_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(is_public_unicast_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+
+        // Regression check: cloned watch receiver must mark current generation seen before select!
+        let (tx, rx) = watch::channel(0u64);
+        let _ = tx.send(1);
+        let mut conn_rx = rx.clone();
+        let _ = *conn_rx.borrow_and_update();
+        assert!(!conn_rx.has_changed().unwrap_or(true));
+        let _ = tx.send(2);
+        assert!(conn_rx.has_changed().unwrap_or(false));
+
+        // Custom proxy parser & base64 encoder checks (including percent-encoded credentials).
+        let cp = parse_custom_proxy("socks5://alice%40mail:p%23ss%3A1@1.2.3.4:1080").expect("valid socks5");
+        assert_eq!(cp.kind, CustomProxyKind::Socks5);
+        assert_eq!(cp.host, "1.2.3.4");
+        assert_eq!(cp.port, 1080);
+        assert_eq!(cp.auth, Some(("alice@mail".into(), "p#ss:1".into())));
+        assert!(parse_custom_proxy("http://proxy.example.com:8080").is_ok());
+        assert!(parse_custom_proxy("ftp://1.2.3.4:21").is_err());
+        assert!(parse_custom_proxy("socks5://1.2.3.4").is_err());
+        assert_eq!(base64_encode(b"alice:sec"), "YWxpY2U6c2Vj");
+        assert!(is_valid_hostname("api.openai.com"));
+        assert!(!is_valid_hostname("evil.com\r\nX-Injected: 1"));
+        assert!(!is_valid_hostname("bad host"));
+
+        // Minimal valid TLS ClientHello with SNI "aicode.googleapis.com".
+        let host = b"aicode.googleapis.com";
+        let sni_ext_len = (2 + 1 + 2 + host.len()) as u16;
+        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03];
+        ch.extend_from_slice(&[0u8; 32]); // random
+        ch.push(0); // session_id len
+        ch.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        ch.extend_from_slice(&[0x01, 0x00]); // compression
+        let exts_len = 4 + sni_ext_len;
+        ch.extend_from_slice(&exts_len.to_be_bytes());
+        ch.extend_from_slice(&[0x00, 0x00]); // SNI ext type
+        ch.extend_from_slice(&sni_ext_len.to_be_bytes());
+        ch.extend_from_slice(&((1 + 2 + host.len()) as u16).to_be_bytes());
+        ch.push(0x00); // host_name type
+        ch.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        ch.extend_from_slice(host);
+        assert_eq!(extract_tls_sni(&ch).as_deref(), Some("aicode.googleapis.com"));
     }
 }

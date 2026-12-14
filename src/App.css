@@ -34,10 +34,28 @@
   --border: rgba(255, 255, 255, 0.075);
   --border-hi: rgba(255, 255, 255, 0.14);
   --ok: #4ade80;
+  --dot-ok: #4ade80;
+  --ok-bg: rgba(74, 222, 128, 0.11);
+  --ok-bg-hover: rgba(74, 222, 128, 0.18);
+  --ok-border: rgba(74, 222, 128, 0.34);
+  --ok-border-hover: rgba(74, 222, 128, 0.54);
+  --ok-soft-bg: rgba(74, 222, 128, 0.09);
+  --ok-soft-border: rgba(74, 222, 128, 0.3);
   --warn: #fbbf24;
   --err: #f87171;
   --font: "JetBrains Mono", "Cascadia Mono", Consolas, "Segoe UI", sans-serif;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.shell.mode-codex {
+  --ok: #60a5fa;
+  --dot-ok: #3b82f6;
+  --ok-bg: rgba(59, 130, 246, 0.13);
+  --ok-bg-hover: rgba(59, 130, 246, 0.22);
+  --ok-border: rgba(59, 130, 246, 0.4);
+  --ok-border-hover: rgba(96, 165, 250, 0.62);
+  --ok-soft-bg: rgba(59, 130, 246, 0.1);
+  --ok-soft-border: rgba(59, 130, 246, 0.36);
 }
 
 *,
@@ -96,7 +114,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 6px 0 14px;
+  padding: 0 6px 0 0;
   background: var(--bg-side);
   border-bottom: 1px solid var(--border);
 }
@@ -104,6 +122,7 @@ button {
 .titleDrag {
   flex: 1;
   height: 100%;
+  padding-left: 14px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -118,6 +137,7 @@ button {
   font-weight: 500;
   color: var(--text-sec);
   letter-spacing: -0.01em;
+  pointer-events: none;
 }
 
 .winControls {
@@ -156,13 +176,69 @@ button {
 }
 
 .sidebar {
-  width: 166px;
+  position: relative;
+  z-index: 10;
+  width: 52px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   padding: 12px 8px 10px;
   background: var(--bg-side);
   border-right: 1px solid var(--border);
+  overflow: visible;
+  transition: width 0.28s var(--ease);
+}
+
+.sidebar.expanded {
+  width: 166px;
+}
+
+.sideToggleZone {
+  position: absolute;
+  top: 6px;
+  right: -16px;
+  width: 32px;
+  height: 54px;
+  z-index: 25;
+  display: grid;
+  place-items: center;
+}
+
+.sideToggleBtn {
+  width: 22px;
+  height: 36px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-hi);
+  color: var(--text-sec);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+  opacity: 0;
+  transform: scale(0.86);
+  pointer-events: none;
+  transition: opacity 0.16s var(--ease), transform 0.2s var(--ease), background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.sideToggleZone:hover .sideToggleBtn,
+.sideToggleBtn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: scale(1);
+}
+
+.sideToggleBtn:hover {
+  background: #1f1f24;
+  border-color: rgba(255, 255, 255, 0.26);
+  color: var(--text);
+}
+
+.sideToggleBtn > svg {
+  transition: transform 0.28s var(--ease);
+}
+
+.sidebar.expanded .sideToggleBtn > svg {
+  transform: rotate(180deg);
 }
 
 .navList {
@@ -193,13 +269,56 @@ button {
   width: 2px;
   border-radius: 2px;
   background: var(--text);
+  transition: background-color 0.35s var(--ease);
+}
+
+.shell.mode-codex .navIndicator::before {
+  background: var(--dot-ok);
+}
+
+/* Smooth animated flip for the Antigravity <-> Codex sidebar item */
+.navSwap {
+  position: relative;
+  flex: 1;
+  height: 20px;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.navSwapItem {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  transition: transform 0.34s var(--ease), opacity 0.28s var(--ease);
+}
+
+.navSwapItem.ag {
+  transform: translateY(0%);
+  opacity: 1;
+}
+
+.navSwapItem.codex {
+  transform: translateY(100%);
+  opacity: 0;
+}
+
+.navSwap.is-codex .navSwapItem.ag {
+  transform: translateY(-100%);
+  opacity: 0;
+}
+
+.navSwap.is-codex .navSwapItem.codex {
+  transform: translateY(0%);
+  opacity: 1;
 }
 
 .navItem {
   position: relative;
   z-index: 1;
   height: 32px;
-  padding: 0 10px;
+  padding: 0 11px;
   border-radius: 6px;
   display: flex;
   align-items: center;
@@ -207,7 +326,13 @@ button {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-sec);
+  overflow: hidden;
   transition: color 0.15s ease, background 0.15s ease;
+}
+
+.navItem > svg,
+.navSwapItem > svg {
+  flex-shrink: 0;
 }
 
 .navItem:hover {
@@ -223,40 +348,78 @@ button {
 .navLabel {
   flex: 1;
   text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.sidebar.expanded .navLabel {
+  opacity: 1;
 }
 
 .navCount {
   font-size: 10.5px;
   color: var(--text-muted);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.sidebar.expanded .navCount {
+  opacity: 1;
 }
 
 .navItem.active .navCount {
   color: var(--text-sec);
 }
 
+.sidebar:not(.expanded) .navItem > .dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+}
+
 .sideFoot {
   margin-top: auto;
-  padding: 8px 6px 2px;
+  padding: 8px 0 2px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   font-size: 10.5px;
   color: var(--text-muted);
+  transition: padding 0.28s var(--ease);
+}
+
+.sidebar.expanded .sideFoot {
+  padding: 8px 6px 2px;
 }
 
 .tgLink {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 7px;
   width: 100%;
   height: 26px;
-  padding: 0 7px;
+  padding: 0 11px;
   border-radius: 5px;
   font-size: 11px;
   color: var(--text-sec);
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid var(--border);
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  overflow: hidden;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, padding 0.28s var(--ease);
+}
+
+.tgLink > svg {
+  flex-shrink: 0;
+}
+
+.sidebar.expanded .tgLink {
+  padding: 0 7px;
 }
 
 .tgLink:hover {
@@ -269,13 +432,35 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.sidebar.expanded .tgLink > span {
+  opacity: 1;
 }
 
 .sideState {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  padding: 0 15px;
+  overflow: hidden;
+  transition: padding 0.28s var(--ease);
+}
+
+.sidebar.expanded .sideState {
   padding: 0 4px;
+}
+
+.sideState > span:last-child {
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.sidebar.expanded .sideState > span:last-child {
+  opacity: 1;
 }
 
 /* ================= DOTS ================= */
@@ -287,9 +472,10 @@ button {
   flex-shrink: 0;
   display: inline-block;
   background: var(--text-muted);
+  transition: background-color 0.36s var(--ease), box-shadow 0.36s var(--ease);
 }
 
-.dot.ok { background: var(--ok); }
+.dot.ok { background: var(--dot-ok); }
 .dot.warn { background: var(--warn); }
 .dot.err { background: var(--err); }
 
@@ -371,41 +557,173 @@ button {
 .viewMeta {
   font-size: 11px;
   color: var(--text-sec);
+  transition: color 0.32s var(--ease);
 }
 
 .viewMeta.ok { color: var(--ok); }
 .viewMeta.warn { color: var(--warn); }
 .viewMeta.err { color: var(--err); }
 
+/* ================= MODE SWITCHER & PAGE-FLIP PAGER ================= */
+
+.modeSwitchWrap {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: center;
+  margin-bottom: 10px;
+}
+
+.modeSwitch {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 248px;
+  height: 28px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--bg-side);
+  border: 1px solid var(--border-hi);
+  transition: border-color 0.35s var(--ease), box-shadow 0.35s var(--ease);
+}
+
+.shell.mode-codex .modeSwitch {
+  border-color: rgba(59, 130, 246, 0.32);
+}
+
+.modeSwitchThumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  height: calc(100% - 4px);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  transition: transform 0.38s var(--ease), background-color 0.35s var(--ease), border-color 0.35s var(--ease);
+  pointer-events: none;
+}
+
+.modeSwitch.codex .modeSwitchThumb {
+  transform: translateX(100%);
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(96, 165, 250, 0.42);
+}
+
+.modeSwitch.transportSwitch {
+  width: 176px;
+  height: 24px;
+}
+
+.modeSwitch.transportSwitch .modeSwitchBtn {
+  font-size: 10.5px;
+}
+
+.modeSwitch.transportSwitch.right .modeSwitchThumb {
+  transform: translateX(100%);
+}
+
+.modeSwitchBtn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-sec);
+  border-radius: 999px;
+  transition: color 0.24s ease;
+}
+
+.modeSwitchBtn:hover {
+  color: var(--text);
+}
+
+.modeSwitchBtn.active {
+  color: var(--text);
+}
+
+.modeSwitch.codex .modeSwitchBtn.active {
+  color: #dbeafe;
+}
+
+.modePager {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.modeTrack {
+  flex: 1;
+  min-height: 0;
+  width: 200%;
+  display: flex;
+  transform: translateX(0%);
+  transition: transform 0.42s var(--ease);
+  will-change: transform;
+}
+
+.modeTrack.codex {
+  transform: translateX(-50%);
+}
+
+.modePane {
+  width: 50%;
+  flex: 0 0 50%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  opacity: 0.25;
+  transform: scale(0.975);
+  transition: opacity 0.34s var(--ease), transform 0.42s var(--ease);
+  pointer-events: none;
+}
+
+.modePane.active {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
 /* ================= OVERVIEW (MINIMALIST) ================= */
 
 .launchBlock {
   flex-shrink: 0;
-  padding: 2px 0 16px;
+  padding: 0 0 11px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  align-items: center;
+  text-align: center;
+  gap: 9px;
 }
 
 .launchHead {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  align-items: center;
+  gap: 3px;
 }
 
 .statusLine {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 7px;
   font-size: 11px;
   color: var(--text-sec);
 }
 
 .heroTitle {
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 600;
   letter-spacing: -0.03em;
   color: var(--text);
+  line-height: 1.25;
 }
 
 .heroSub {
@@ -415,7 +733,7 @@ button {
 
 .btnPrimary {
   width: 192px;
-  height: 36px;
+  height: 34px;
   padding: 0 14px;
   border-radius: 6px;
   background: var(--text);
@@ -450,14 +768,34 @@ button {
 }
 
 .launchActions {
+  width: 100%;
+  max-width: 196px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
+  gap: 10px;
   flex-wrap: nowrap;
+  transition: max-width 0.32s var(--ease);
+}
+
+.launchActions.multi {
+  max-width: 440px;
+}
+
+.launchActions > .btnPrimary,
+.launchActions > .btnUpdate,
+.launchActions > .btnJump,
+.launchActions > .btnSecondary {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .btnJump {
-  height: 36px;
+  height: 34px;
   padding: 0 13px;
   border-radius: 6px;
   background: rgba(251, 191, 36, 0.1);
@@ -479,11 +817,11 @@ button {
 }
 
 .btnUpdate {
-  height: 36px;
+  height: 34px;
   padding: 0 13px;
   border-radius: 6px;
-  background: rgba(74, 222, 128, 0.11);
-  border: 1px solid rgba(74, 222, 128, 0.34);
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
   color: var(--ok);
   font-size: 11.5px;
   font-weight: 600;
@@ -492,12 +830,12 @@ button {
   justify-content: center;
   gap: 7px;
   white-space: nowrap;
-  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s var(--ease), opacity 0.15s ease;
+  transition: background 0.25s var(--ease), border-color 0.25s var(--ease), color 0.32s var(--ease), transform 0.12s var(--ease), opacity 0.15s ease;
 }
 
 .btnUpdate:hover:not(:disabled) {
-  background: rgba(74, 222, 128, 0.18);
-  border-color: rgba(74, 222, 128, 0.54);
+  background: var(--ok-bg-hover);
+  border-color: var(--ok-border-hover);
 }
 
 .btnUpdate:active:not(:disabled) {
@@ -560,7 +898,7 @@ button {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--text-muted);
-  margin: 12px 0 6px;
+  margin: 9px 0 4px;
 }
 
 .kvTable {
@@ -573,7 +911,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  height: 29px;
+  height: 26px;
   border-bottom: 1px solid var(--border);
   font-size: 12px;
 }
@@ -594,6 +932,7 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  transition: color 0.34s var(--ease);
 }
 
 .kvVal.ok { color: var(--ok); }
@@ -603,7 +942,7 @@ button {
 
 .healNote {
   margin-top: auto;
-  padding-top: 10px;
+  padding-top: 8px;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -618,8 +957,8 @@ button {
   margin-top: auto;
   padding: 5px 9px;
   border-radius: 6px;
-  background: rgba(74, 222, 128, 0.09);
-  border: 1px solid rgba(74, 222, 128, 0.3);
+  background: var(--ok-soft-bg);
+  border: 1px solid var(--ok-soft-border);
   display: flex;
   align-items: center;
   gap: 7px;
@@ -630,6 +969,7 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   animation: fadeIn 0.16s var(--ease) both;
+  transition: background-color 0.34s var(--ease), border-color 0.34s var(--ease), color 0.34s var(--ease);
 }
 
 .retryHint > svg {
@@ -736,6 +1076,7 @@ button {
 .pathBadge {
   font-size: 10.5px;
   font-weight: 500;
+  transition: color 0.32s var(--ease);
 }
 
 .pathBadge.ok { color: var(--ok); }
@@ -777,6 +1118,7 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: color 0.32s var(--ease);
 }
 
 .agHint.warn { color: var(--warn); }
@@ -871,6 +1213,7 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: color 0.32s var(--ease);
 }
 
 .webAiStat.ok { color: var(--ok); }
@@ -1103,6 +1446,15 @@ button {
   border-bottom: 1px solid var(--border);
 }
 
+.patchActionBlock .launchActions {
+  max-width: none;
+  justify-content: flex-start;
+}
+
+.patchActionBlock .launchActions > * {
+  flex: 0 0 auto;
+}
+
 .patchDesc {
   font-size: 11px;
   color: var(--text-sec);
@@ -1257,6 +1609,7 @@ button {
 .logText {
   color: var(--text-sec);
   word-break: break-word;
+  transition: color 0.32s var(--ease);
 }
 
 .logText.ok { color: var(--ok); }

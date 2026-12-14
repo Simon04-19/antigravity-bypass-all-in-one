@@ -45,9 +45,17 @@ fn default_mtu() -> u32 {
     1380
 }
 
+fn default_ag_transport() -> String {
+    "warp".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub smart_dns_enabled: bool,
+    #[serde(default = "default_ag_transport")]
+    pub ag_transport: String, // "warp" (WARP MASQUE + fallback Smart DNS) | "smart_dns"
+    #[serde(default)]
+    pub custom_proxy_url: Option<String>,
     #[serde(default = "default_true")]
     pub web_ai_enabled: bool,
     pub best_doh_url: Option<String>,
@@ -83,12 +91,27 @@ pub struct AppConfig {
     pub launch_ide: bool,
     #[serde(default)]
     pub launch_cli: bool,
+    // OpenAI Codex clients on Windows (Desktop App, CLI, VS Code / Cursor IDE):
+    #[serde(default)]
+    pub codex_desktop_path: Option<String>,
+    #[serde(default)]
+    pub codex_cli_path: Option<String>,
+    #[serde(default)]
+    pub codex_ide_path: Option<String>,
+    #[serde(default)]
+    pub launch_codex_desktop: bool,
+    #[serde(default)]
+    pub launch_codex_cli: bool,
+    #[serde(default)]
+    pub launch_codex_ide: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             smart_dns_enabled: true,
+            ag_transport: default_ag_transport(),
+            custom_proxy_url: None,
             web_ai_enabled: true,
             best_doh_url: None,
             best_doh_bootstrap_ip: None,
@@ -108,6 +131,12 @@ impl Default for AppConfig {
             launch_ag2: false,
             launch_ide: false,
             launch_cli: false,
+            codex_desktop_path: None,
+            codex_cli_path: None,
+            codex_ide_path: None,
+            launch_codex_desktop: false,
+            launch_codex_cli: false,
+            launch_codex_ide: false,
         }
     }
 }
@@ -115,6 +144,10 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn has_launch_target(&self) -> bool {
         self.launch_ag2 || self.launch_ide || self.launch_cli
+    }
+
+    pub fn has_codex_launch_target(&self) -> bool {
+        self.launch_codex_desktop || self.launch_codex_cli || self.launch_codex_ide
     }
 
     pub fn app_dir() -> PathBuf {
@@ -182,6 +215,9 @@ impl AppConfig {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
                 if !matches!(cfg.vpn_mtu, 1280 | 1380 | 1420) {
                     cfg.vpn_mtu = 1380;
+                }
+                if !matches!(cfg.ag_transport.as_str(), "warp" | "smart_dns") {
+                    cfg.ag_transport = default_ag_transport();
                 }
                 return cfg;
             }

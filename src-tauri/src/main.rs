@@ -19,18 +19,21 @@ use freeze::{
 use network::{
     benchmark_all_doh, build_doh_client, check_external_geo, clean_stale_proxy,
     detect_active_vpn, extract_host, flush_dns_cache, has_basic_internet, has_gpo_nrpt_override,
-    next_lower_mtu, optimize_tun_mtu, probe_antigravity_endpoint, probe_direct_sni_fallbacks,
-    probe_oauth_sni_fallback, probe_oauth_tls, probe_single_doh, probe_web_ai_services,
+    next_lower_mtu, optimize_tun_mtu, probe_antigravity_endpoint, probe_codex_endpoint,
+    probe_direct_sni_fallbacks, probe_oauth_sni_fallback, probe_oauth_tls, probe_single_doh,
+    probe_web_ai_services,
     remove_nrpt_rules, start_doh_relay, summarize_dns_failures, DnsProbeItem, DohRelayHandle,
     RelayProxyOverride, WebAiProbeItem,
 };
 use webproxy::{
-    apply_system_pac, kill_orphaned_usque, probe_web_proxy_routes, remove_system_pac,
-    start_web_proxy, WebProxyHandle, WebProxyRoutes,
+    apply_system_pac, kill_orphaned_usque, parse_custom_proxy, probe_antigravity_node_health,
+    probe_antigravity_pool, probe_codex_node_health, probe_codex_pool, probe_web_proxy_routes,
+    remove_system_pac, start_web_proxy, WebProxyHandle, WebProxyRoutes,
 };
 use patcher::{
-    ensure_patches_with_paths, find_ag_files_with_paths, is_antigravity_running,
-    is_safe_local_user_path, kill_antigravity, launch_antigravity_targets, open_url_unelevated,
+    detect_running_clients, ensure_patches_with_paths, find_ag_files_with_paths,
+    find_codex_files_with_paths, is_antigravity_running, is_safe_local_user_path, kill_antigravity,
+    launch_antigravity_targets, launch_codex_targets, open_url_unelevated,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -157,6 +160,7 @@ pub struct UiState {
     pub patch_status: String,
     pub network_mode: String,
     pub web_proxy_mode: Option<String>,
+    pub ag_proxy_port: Option<u16>,
     pub active_dns: Option<String>,
     pub last_dns_error: Option<String>,
     pub last_auto_heal: Option<String>,
@@ -167,6 +171,16 @@ pub struct UiState {
     pub ag2_path_valid: bool,
     pub ide_path_valid: bool,
     pub cli_path_valid: bool,
+    pub codex_running: bool,
+    pub codex_last_response_at: Option<String>,
+    pub codex_last_response_ms: Option<u64>,
+    pub codex_proxy_port: Option<u16>,
+    pub detected_codex_desktop_path: Option<String>,
+    pub detected_codex_cli_path: Option<String>,
+    pub detected_codex_ide_path: Option<String>,
+    pub codex_desktop_path_valid: bool,
+    pub codex_cli_path_valid: bool,
+    pub codex_ide_path_valid: bool,
     pub health: HealthReport,
     pub dns_results: Vec<DnsProbeItem>,
     pub logs: Vec<String>,
@@ -192,6 +206,8 @@ struct SharedInner {
     last_dns_retry: Option<Instant>,
     dns_retry_backoff_secs: u64,
     last_web_ai_check: Option<Instant>,
+    last_ag_warp_check: Option<Instant>,
+    last_codex_warp_check: Option<Instant>,
     last_route_switch_at: Option<Instant>,
     retry_prompt_set_at: Option<Instant>,
     retry_prompt_log_total: u64,
@@ -500,7 +516,9 @@ async fn stop_web_proxy_locked(app: Option<&AppHandle>, shared: &AppState) {
     let handle = {
         let mut g = shared.inner.lock().await;
         let had = g.web_proxy.take();
-        if g.state.web_proxy_mode.take().is_some() {
+        let port_was = g.state.codex_proxy_port.take();
+        let ag_port_was = g.state.ag_proxy_port.take();
+        if g.state.web_proxy_mode.take().is_some() || port_was.is_some() || ag_port_was.is_some() {
             if let Some(a) = app {
                 emit_state(a, &g.state);
             }
@@ -520,60 +538,144 @@ async fn stop_web_proxy_async(app: Option<&AppHandle>, shared: &AppState) {
     stop_web_proxy_locked(app, shared).await;
 }
 
-/// Ensures the WARP MASQUE + local PAC Web-AI proxy matches current config & VPN state (independent of Smart DNS!).
+/// Ensures the WARP MASQUE + local selective proxy matches current config (Web-AI / Antigravity WARP / Codex) & VPN state.
 async fn sync_web_proxy(app: &AppHandle, shared: &AppState) {
     let _guard = shared.web_proxy_lock.lock().await;
 
-    let (enabled, vpn_known, already_running, preferred_ip) = {
+    let (web_ai_enabled, ag_wants_warp, custom_proxy_opt, vpn_known, already_running, was_vpn_pass, preferred_ip) = {
         let g = shared.inner.lock().await;
+        let cp = g
+            .state
+            .config
+            .custom_proxy_url
+            .as_deref()
+            .and_then(|s| parse_custom_proxy(s).ok());
         (
             g.state.config.web_ai_enabled,
+            g.state.config.ag_transport == "warp",
+            cp,
             !g.last_vpn_key.is_empty(),
             g.web_proxy.is_some(),
+            g.web_proxy.as_ref().is_some_and(|w| w.is_vpn_passthrough()),
             g.relay.as_ref().and_then(|r| r.primary_proxy_ip),
         )
     };
+    let proxy_needed = web_ai_enabled || ag_wants_warp || custom_proxy_opt.is_some();
 
     let vpn_active = vpn_known
         || tokio::task::spawn_blocking(|| detect_active_vpn().is_some())
             .await
             .unwrap_or(false);
 
-    if shared.exiting.load(Ordering::SeqCst) || !enabled || vpn_active {
+    if shared.exiting.load(Ordering::SeqCst) || !proxy_needed {
         if already_running {
             stop_web_proxy_locked(Some(app), shared).await;
             let mut g = shared.inner.lock().await;
-            push_log(
-                &mut g,
-                if vpn_active {
-                    "[Веб-ИИ] WARP/PAC остановлен (активен VPN)"
-                } else {
-                    "[Веб-ИИ] Обход отключён, системный PAC очищен"
-                },
-            );
+            push_log(&mut g, "[Веб-ИИ] Прокси остановлен, системный PAC очищен");
             emit_state(app, &g.state);
         }
         return;
     }
 
-    if already_running {
+    if vpn_active {
+        if already_running && !was_vpn_pass {
+            // Keep the local loopback listener alive in direct-passthrough mode so already-running
+            // Antigravity/Codex processes using HTTPS_PROXY=127.0.0.1:<port> keep working seamlessly via VPN!
+            let wp_opt = {
+                let mut g = shared.inner.lock().await;
+                g.state.web_proxy_mode = None;
+                g.state.ag_proxy_port = None;
+                g.state.codex_proxy_port = None;
+                push_log(&mut g, "[Сеть] WARP/PAC остановлен — прокси переведён в прямой проброс через VPN");
+                emit_state(app, &g.state);
+                g.web_proxy.as_ref().map(|w| w.proxy_port)
+            };
+            if wp_opt.is_some() {
+                let mut g = shared.inner.lock().await;
+                if let Some(wp) = g.web_proxy.take() {
+                    drop(g);
+                    wp.enter_vpn_passthrough().await;
+                    let mut g2 = shared.inner.lock().await;
+                    if !shared.exiting.load(Ordering::SeqCst) {
+                        g2.web_proxy = Some(wp);
+                    } else {
+                        drop(g2);
+                        wp.stop().await;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Leaving VPN passthrough: stop the passthrough-only handle so we restart cleanly with fresh `usque` + probes.
+    if already_running && was_vpn_pass {
+        stop_web_proxy_locked(Some(app), shared).await;
+    } else if already_running {
+        // Already running cleanly: sync custom proxy, UI web_proxy_mode & Windows PAC (never block under mutex!).
+        let (port_opt, clear_pac) = {
+            let mut g = shared.inner.lock().await;
+            let p = g.web_proxy.as_ref().map(|w| {
+                w.set_custom_proxy(custom_proxy_opt.clone());
+                w.proxy_port
+            });
+            let need_clear = if g.state.config.web_ai_enabled {
+                if let Some(wp) = g.web_proxy.as_ref() {
+                    g.state.web_proxy_mode = Some(wp.mode_label().into());
+                }
+                false
+            } else {
+                g.state.web_proxy_mode = None;
+                g.web_proxy.as_ref().is_some_and(|w| w.take_pac_active())
+            };
+            emit_state(app, &g.state);
+            (p, need_clear)
+        };
+        if let Some(port) = port_opt {
+            if web_ai_enabled {
+                if tokio::task::spawn_blocking(move || apply_system_pac(port))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some()
+                {
+                    if let Some(wp) = shared.inner.lock().await.web_proxy.as_ref() {
+                        wp.mark_pac_active();
+                    }
+                }
+            } else if clear_pac {
+                let _ = tokio::task::spawn_blocking(remove_system_pac).await;
+            }
+        }
         return;
     }
 
     {
         let mut g = shared.inner.lock().await;
-        g.state.web_proxy_mode = Some("Запуск WARP MASQUE...".into());
-        emit_state(app, &g.state);
+        if web_ai_enabled {
+            g.state.web_proxy_mode = Some("Запуск WARP MASQUE...".into());
+            emit_state(app, &g.state);
+        }
     }
 
     let res_dir = app.path().resource_dir().ok();
     match start_web_proxy(res_dir, preferred_ip).await {
         Ok((handle, detail)) => {
-            // Re-check exit/VPN/toggle state BEFORE touching Windows AutoConfigURL so concurrent
-            // shutdown or VPN connect can never be overridden by an in-flight startup.
-            let still_wanted = !shared.exiting.load(Ordering::SeqCst) && {
+            let (still_wanted, apply_pac_now, live_cp) = if shared.exiting.load(Ordering::SeqCst) {
+                (false, false, None)
+            } else {
                 let g = shared.inner.lock().await;
-                g.state.config.web_ai_enabled && g.last_vpn_key.is_empty()
+                let cp = g
+                    .state
+                    .config
+                    .custom_proxy_url
+                    .as_deref()
+                    .and_then(|s| parse_custom_proxy(s).ok());
+                let wanted = (g.state.config.web_ai_enabled
+                    || g.state.config.ag_transport == "warp"
+                    || cp.is_some())
+                    && g.last_vpn_key.is_empty();
+                (wanted, g.state.config.web_ai_enabled, cp)
             };
             if !still_wanted {
                 handle.stop().await;
@@ -583,41 +685,45 @@ async fn sync_web_proxy(app: &AppHandle, shared: &AppState) {
                 }
                 return;
             }
+            handle.set_custom_proxy(live_cp);
             let port = handle.proxy_port;
-            if let Err(e) = tokio::task::spawn_blocking(move || apply_system_pac(port))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
-            {
-                handle.stop().await;
-                let mut g = shared.inner.lock().await;
-                g.state.web_proxy_mode = None;
-                push_log(&mut g, format!("[Веб-ИИ] Ошибка применения PAC: {}", e));
-                emit_state(app, &g.state);
-                return;
+            if apply_pac_now {
+                if let Err(e) = tokio::task::spawn_blocking(move || apply_system_pac(port))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                {
+                    let mut g = shared.inner.lock().await;
+                    push_log(&mut g, format!("[Веб-ИИ] Предупреждение PAC: {}", e));
+                } else {
+                    handle.mark_pac_active();
+                }
             }
-            handle.mark_pac_active();
             let mode = handle.mode_label().to_string();
             let (abort_now, old) = {
                 let mut g = shared.inner.lock().await;
-                if shared.exiting.load(Ordering::SeqCst)
-                    || !g.state.config.web_ai_enabled
-                    || !g.last_vpn_key.is_empty()
-                {
+                let wanted_now = !shared.exiting.load(Ordering::SeqCst)
+                    && (g.state.config.web_ai_enabled
+                        || g.state.config.ag_transport == "warp"
+                        || g.state.config.custom_proxy_url.is_some())
+                    && g.last_vpn_key.is_empty();
+                if !wanted_now {
                     if g.web_proxy.is_none() && g.state.web_proxy_mode.take().is_some() {
                         emit_state(app, &g.state);
                     }
                     (true, None)
                 } else {
                     let old = g.web_proxy.replace(handle);
-                    g.state.web_proxy_mode = Some(mode);
+                    if g.state.config.web_ai_enabled {
+                        g.state.web_proxy_mode = Some(mode);
+                    }
+                    g.state.codex_proxy_port = Some(port);
                     g.last_web_ai_check = Some(Instant::now());
-                    push_log(&mut g, format!("[Веб-ИИ] Прокси 127.0.0.1:{} + PAC активен ({})", port, detail));
+                    push_log(&mut g, format!("[WARP] Локальный прокси 127.0.0.1:{} активен ({})", port, detail));
                     emit_state(app, &g.state);
                     (false, old)
                 }
             };
             if abort_now {
-                // Note: handle was not stored; `stop_web_proxy_locked` clears PAC if needed, and handle drops & cleans up.
                 let _ = tokio::task::spawn_blocking(remove_system_pac).await;
                 return;
             }
@@ -628,7 +734,7 @@ async fn sync_web_proxy(app: &AppHandle, shared: &AppState) {
         Err(e) => {
             let mut g = shared.inner.lock().await;
             g.state.web_proxy_mode = None;
-            push_log(&mut g, format!("[Веб-ИИ] Ошибка запуска прокси: {}", e));
+            push_log(&mut g, format!("[WARP] Ошибка запуска прокси: {}", e));
             emit_state(app, &g.state);
         }
     }
@@ -798,6 +904,7 @@ async fn setup_network_route(
 
     let (
         smart_enabled,
+        ag_transport,
         web_ai_enabled,
         auto_mtu,
         vpn_mtu,
@@ -828,6 +935,7 @@ async fn setup_network_route(
         }
         (
             g.state.config.smart_dns_enabled,
+            g.state.config.ag_transport.clone(),
             g.state.config.web_ai_enabled,
             g.state.config.auto_mtu,
             g.state.config.vpn_mtu,
@@ -861,7 +969,7 @@ async fn setup_network_route(
             shared.inner.lock().await.last_vpn_key = vpn.key.clone();
         }
         stop_relay_async(shared).await;
-        stop_web_proxy_async(Some(app), shared).await;
+        sync_web_proxy(app, shared).await;
         let mtu_ok = if auto_mtu {
             let v_clone = vpn.clone();
             tokio::task::spawn_blocking(move || optimize_tun_mtu(&v_clone, vpn_mtu))
@@ -952,12 +1060,184 @@ async fn setup_network_route(
         let mut g = shared.inner.lock().await;
         g.last_vpn_key.clear();
     }
-    if web_ai_enabled {
-        let app_wp = app.clone();
-        let shared_wp = shared.clone();
-        tokio::spawn(async move {
-            sync_web_proxy(&app_wp, &shared_wp).await;
-        });
+
+    let custom_proxy_cfg = {
+        let g = shared.inner.lock().await;
+        g.state
+            .config
+            .custom_proxy_url
+            .as_deref()
+            .and_then(|s| parse_custom_proxy(s).ok())
+    };
+
+    // Primary Antigravity transport: personal custom proxy (if set) OR WARP MASQUE (`usque.exe` + 3-node hot pool
+    // behind transparent 127.0.0.56:443), with automatic fallback to Smart DNS if WARP fails.
+    if (custom_proxy_cfg.is_some() || ag_transport == "warp") && !force_benchmark {
+        {
+            let mut g = shared.inner.lock().await;
+            g.state.network_mode = if custom_proxy_cfg.is_some() {
+                "Подключение своего прокси...".into()
+            } else {
+                "Запуск WARP MASQUE...".into()
+            };
+            g.state.last_dns_error = None;
+            emit_state(app, &g.state);
+        }
+        sync_web_proxy(app, shared).await;
+
+        let warp_ctx = {
+            let mut g = shared.inner.lock().await;
+            let force_reprobe = exclude_host.is_some();
+            if force_reprobe {
+                if let Some(cur_ip) = g.web_proxy.as_ref().and_then(|w| w.routes().antigravity).map(|r| r.ip) {
+                    g.tls_failed_ips.insert(cur_ip);
+                }
+            }
+            g.web_proxy.as_ref().map(|wp| {
+                (
+                    wp.proxy_port,
+                    wp.ag_local_ip,
+                    wp.probe_secret().to_string(),
+                    wp.warp_port.is_some(),
+                    wp.ag_pool(),
+                    g.tls_failed_ips.clone(),
+                    force_reprobe,
+                )
+            })
+        };
+
+        if let Some((port, Some(ag_local_ip), secret, has_warp, cur_pool, banned_ips, force_reprobe)) = warp_ctx {
+            let (ready_mode, ready_pool) = if let Some(ref cp) = custom_proxy_cfg {
+                (Some(format!("Свой прокси ({})", cp.display_label())), Vec::new())
+            } else {
+                let pool = if !force_reprobe && !cur_pool.is_empty() {
+                    cur_pool
+                } else {
+                    probe_antigravity_pool(port, &secret, has_warp, None, &banned_ips).await
+                };
+                if let Some(&first) = pool.first() {
+                    let extras = pool.len().saturating_sub(1);
+                    let label = if first.via_warp {
+                        if extras > 0 {
+                            format!("WARP MASQUE ({} · +{})", first.ip, extras)
+                        } else {
+                            format!("WARP MASQUE ({})", first.ip)
+                        }
+                    } else {
+                        format!("WARP Split ({})", first.ip)
+                    };
+                    (Some(label), pool)
+                } else {
+                    (None, Vec::new())
+                }
+            };
+
+            if let Some(mode_str) = ready_mode {
+                let warp_override = RelayProxyOverride {
+                    proxy_ip: Some(ag_local_ip),
+                    oauth_proxy_ip: None,
+                    rewrite_ai_direct: false,
+                    rewrite_oauth_direct: false,
+                    direct_sni_only: true,
+                    http1_only: false,
+                };
+                let warp_url = format!("sni://{}", ag_local_ip);
+                let relay_res = match start_doh_relay(warp_url.clone(), None, warp_override.clone(), None).await {
+                    Ok(h) => Ok(h),
+                    Err(e) if e.contains("Порт 53") => {
+                        stop_relay_async(shared).await;
+                        start_doh_relay(warp_url, None, warp_override, None).await
+                    }
+                    Err(e) => Err(e),
+                };
+
+                if let Ok(handle) = relay_res {
+                    if shared.exiting.load(Ordering::SeqCst) {
+                        handle.stop().await;
+                        let _ = tokio::task::spawn_blocking(remove_nrpt_rules).await;
+                        return ("Завершение работы".into(), false);
+                    }
+                    let fresh_cursors = tokio::task::spawn_blocking(|| {
+                        let mut m = HashMap::new();
+                        seed_existing_log_cursors(&mut m);
+                        m
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                    let old_relay = {
+                        let mut g = shared.inner.lock().await;
+                        if let Some(wp) = g.web_proxy.as_ref() {
+                            wp.set_custom_proxy(custom_proxy_cfg.clone());
+                            if !ready_pool.is_empty() {
+                                wp.set_ag_pool(ready_pool.clone());
+                            }
+                            wp.set_ag_via_warp(true);
+                            wp.reset_warp_fail_streak();
+                            wp.reset_ag_tunnels();
+                        }
+                        let old = g.relay.replace(handle);
+                        g.state.ag_proxy_port = Some(443);
+                        g.state.active_dns = Some(mode_str.clone());
+                        g.state.last_dns_error = None;
+                        g.state.network_mode = mode_str.clone();
+                        g.consecutive_ping_fails = 0;
+                        g.consecutive_oauth_fails = 0;
+                        g.last_log_cursor = fresh_cursors;
+                        g.log_cursor_seeded = true;
+                        g.last_route_switch_at = Some(Instant::now());
+                        g.last_ag_warp_check = Some(Instant::now());
+                        g.state.health.port53_ok = true;
+                        g.state.health.network_ok = true;
+                        g.state.health.recompute_summary();
+                        push_log(
+                            &mut g,
+                            format!("[WARP] Прозрачный туннель {} ({}:443, без DoH)", mode_str, ag_local_ip),
+                        );
+                        emit_state(app, &g.state);
+                        old
+                    };
+                    if let Some(old) = old_relay {
+                        old.stop().await;
+                    }
+                    let _ = tokio::task::spawn_blocking(|| {
+                        flush_dns_cache();
+                        reset_all_antigravity_external_tcp()
+                    })
+                    .await;
+                    return (mode_str, false);
+                }
+            }
+        }
+
+        // Automatic fallback to Smart DNS when WARP MASQUE has no verified Antigravity route!
+        let mut g = shared.inner.lock().await;
+        if let Some(wp) = g.web_proxy.as_ref() {
+            wp.set_ag_via_warp(false);
+            wp.reset_ag_tunnels();
+        }
+        g.state.ag_proxy_port = None;
+        push_log(
+            &mut g,
+            "[WARP] Не удалось поднять маршрут Antigravity через WARP — автоматический резерв на Smart DNS",
+        );
+        emit_state(app, &g.state);
+    } else {
+        {
+            let mut g = shared.inner.lock().await;
+            if let Some(wp) = g.web_proxy.as_ref() {
+                wp.set_ag_via_warp(false);
+                wp.reset_ag_tunnels();
+            }
+            g.state.ag_proxy_port = None;
+        }
+        if web_ai_enabled {
+            let app_wp = app.clone();
+            let shared_wp = shared.clone();
+            tokio::spawn(async move {
+                sync_web_proxy(&app_wp, &shared_wp).await;
+            });
+        }
     }
 
     if !smart_enabled {
@@ -1641,19 +1921,30 @@ async fn switch_network_with_freeze(
 }
 
 async fn refresh_detected_paths(app: &AppHandle, shared: &AppState) {
-    let (ag2_cfg, ide_cfg, cli_cfg) = {
+    let (ag2_cfg, ide_cfg, cli_cfg, cd_cfg, cc_cfg, ci_cfg) = {
         let g = shared.inner.lock().await;
         (
             g.state.config.ag2_path.clone(),
             g.state.config.ide_path.clone(),
             g.state.config.cli_path.clone(),
+            g.state.config.codex_desktop_path.clone(),
+            g.state.config.codex_cli_path.clone(),
+            g.state.config.codex_ide_path.clone(),
         )
     };
-    let files = tokio::task::spawn_blocking(move || {
-        find_ag_files_with_paths(ag2_cfg.as_deref(), ide_cfg.as_deref(), cli_cfg.as_deref())
+    let (files, cfiles) = tokio::task::spawn_blocking(move || {
+        (
+            find_ag_files_with_paths(ag2_cfg.as_deref(), ide_cfg.as_deref(), cli_cfg.as_deref()),
+            find_codex_files_with_paths(cd_cfg.as_deref(), cc_cfg.as_deref(), ci_cfg.as_deref()),
+        )
     })
     .await
-    .unwrap_or_else(|_| find_ag_files_with_paths(None, None, None));
+    .unwrap_or_else(|_| {
+        (
+            find_ag_files_with_paths(None, None, None),
+            find_codex_files_with_paths(None, None, None),
+        )
+    });
 
     let mut g = shared.inner.lock().await;
     g.state.detected_ag2_path = files.ag2_client.as_ref().map(|p| p.display().to_string());
@@ -1662,6 +1953,12 @@ async fn refresh_detected_paths(app: &AppHandle, shared: &AppState) {
     g.state.ag2_path_valid = files.ag2_client.is_some();
     g.state.ide_path_valid = files.ide_client.is_some();
     g.state.cli_path_valid = files.cli_client.is_some();
+    g.state.detected_codex_desktop_path = cfiles.desktop_client.as_ref().map(|p| p.display().to_string());
+    g.state.detected_codex_cli_path = cfiles.cli_client.as_ref().map(|p| p.display().to_string());
+    g.state.detected_codex_ide_path = cfiles.ide_client.as_ref().map(|p| p.display().to_string());
+    g.state.codex_desktop_path_valid = cfiles.desktop_client.is_some();
+    g.state.codex_cli_path_valid = cfiles.cli_client.is_some();
+    g.state.codex_ide_path_valid = cfiles.ide_client.is_some();
     g.state.health.ide_found =
         files.ag2_client.is_some() || files.ide_client.is_some() || files.cli_client.is_some();
     g.state.health.recompute_summary();
@@ -1764,8 +2061,13 @@ async fn run_full_launch(app: &AppHandle, shared: &AppState, already_claimed: bo
         let _peek = shared.net_lock.lock().await;
         let reuse_existing = {
             let g = shared.inner.lock().await;
-            g.relay.is_some()
-                && g.state.config.smart_dns_enabled
+            let warp_ok = g.state.config.ag_transport == "warp"
+                && g.state.ag_proxy_port.is_some()
+                && g.web_proxy.as_ref().is_some_and(|w| w.is_warp_alive() && !w.is_vpn_passthrough());
+            let dns_ok = g.state.config.ag_transport == "smart_dns"
+                && g.relay.is_some()
+                && g.state.config.smart_dns_enabled;
+            (warp_ok || dns_ok)
                 && g.state.last_dns_error.is_none()
                 && g.last_vpn_key.is_empty()
                 && g.last_route_switch_at
@@ -1809,6 +2111,7 @@ async fn run_full_launch(app: &AppHandle, shared: &AppState, already_claimed: bo
             ag2_path.as_deref(),
             ide_path.as_deref(),
             cli_path.as_deref(),
+            None,
         )
     })
     .await
@@ -1871,21 +2174,149 @@ async fn run_full_launch(app: &AppHandle, shared: &AppState, already_claimed: bo
     }
 }
 
+async fn run_codex_launch(app: &AppHandle, shared: &AppState) {
+    let (
+        launch_desktop,
+        launch_cli,
+        launch_ide,
+        desktop_path,
+        cli_path,
+        ide_path,
+        need_enable_web_ai,
+    ) = {
+        let mut g = shared.inner.lock().await;
+        let enable_web = !g.state.config.web_ai_enabled && g.last_vpn_key.is_empty();
+        if enable_web {
+            g.state.config.web_ai_enabled = true;
+        }
+        push_log(&mut g, "[Codex] Подготовка сетевого обхода (WARP MASQUE + локальный прокси)...");
+        emit_state(app, &g.state);
+        (
+            g.state.config.launch_codex_desktop,
+            g.state.config.launch_codex_cli,
+            g.state.config.launch_codex_ide,
+            g.state.config.codex_desktop_path.clone(),
+            g.state.config.codex_cli_path.clone(),
+            g.state.config.codex_ide_path.clone(),
+            enable_web,
+        )
+    };
+
+    if need_enable_web_ai {
+        let cfg_snap = shared.inner.lock().await.state.config.clone();
+        let _ = save_config_bg(cfg_snap).await;
+    }
+
+    let vpn_active = tokio::task::spawn_blocking(|| detect_active_vpn().is_some())
+        .await
+        .unwrap_or(false);
+
+    if !vpn_active {
+        sync_web_proxy(app, shared).await;
+    }
+
+    let proxy_port = {
+        let mut g = shared.inner.lock().await;
+        let port = if vpn_active {
+            None
+        } else {
+            g.web_proxy.as_ref().map(|w| w.proxy_port)
+        };
+        g.state.codex_proxy_port = port;
+        g.state.task_label = "Запуск Codex...".into();
+        emit_state(app, &g.state);
+        port
+    };
+
+    let launch_res = tokio::task::spawn_blocking(move || {
+        launch_codex_targets(
+            launch_desktop,
+            launch_cli,
+            launch_ide,
+            desktop_path.as_deref(),
+            cli_path.as_deref(),
+            ide_path.as_deref(),
+            proxy_port,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| patcher::LaunchResult {
+        launched: Vec::new(),
+        errors: vec![format!("Ошибка запуска Codex: {}", e)],
+    });
+
+    let launched_ok = !launch_res.launched.is_empty();
+    {
+        let mut g = shared.inner.lock().await;
+        for it in &launch_res.launched {
+            push_log(
+                &mut g,
+                match proxy_port {
+                    Some(p) => format!("[Codex] Запущен {} (через 127.0.0.1:{})", it, p),
+                    None => format!("[Codex] Запущен {} (через VPN)", it),
+                },
+            );
+        }
+        if launched_ok {
+            g.state.codex_running = true;
+        }
+        for err in &launch_res.errors {
+            push_log(&mut g, format!("[Codex] {}", err));
+        }
+        if !launch_res.errors.is_empty() {
+            notify_win(
+                shared,
+                "Ошибка запуска Codex",
+                &launch_res.errors.join(" · "),
+                NotifyKind::Error,
+            );
+        }
+        g.state.running_task = false;
+        g.state.task_label = "Готово".into();
+        emit_state(app, &g.state);
+    }
+
+    let app_bg = app.clone();
+    let s_bg = shared.clone();
+    tokio::spawn(async move {
+        let ping_ms = probe_codex_endpoint(proxy_port).await;
+        let now_str = Local::now().format("%H:%M:%S").to_string();
+        let mut g = s_bg.inner.lock().await;
+        if let Some(ms) = ping_ms {
+            g.state.codex_last_response_at = Some(now_str);
+            g.state.codex_last_response_ms = Some(ms);
+            push_log(&mut g, format!("[Codex] OpenAI API ответил за {} мс", ms));
+        }
+        emit_state(&app_bg, &g.state);
+    });
+}
+
 async fn run_startup_health_check(app: &AppHandle, shared: &AppState) {
-    let (relay_active, ag2_cfg, ide_cfg, cli_cfg) = {
+    let (relay_active, ag2_cfg, ide_cfg, cli_cfg, cd_cfg, cc_cfg, ci_cfg) = {
         let g = shared.inner.lock().await;
         (
             g.relay.is_some(),
             g.state.config.ag2_path.clone(),
             g.state.config.ide_path.clone(),
             g.state.config.cli_path.clone(),
+            g.state.config.codex_desktop_path.clone(),
+            g.state.config.codex_cli_path.clone(),
+            g.state.config.codex_ide_path.clone(),
         )
     };
-    let files = tokio::task::spawn_blocking(move || {
-        find_ag_files_with_paths(ag2_cfg.as_deref(), ide_cfg.as_deref(), cli_cfg.as_deref())
+    let (files, cfiles) = tokio::task::spawn_blocking(move || {
+        (
+            find_ag_files_with_paths(ag2_cfg.as_deref(), ide_cfg.as_deref(), cli_cfg.as_deref()),
+            find_codex_files_with_paths(cd_cfg.as_deref(), cc_cfg.as_deref(), ci_cfg.as_deref()),
+        )
     })
     .await
-    .unwrap_or_else(|_| find_ag_files_with_paths(None, None, None));
+    .unwrap_or_else(|_| {
+        (
+            find_ag_files_with_paths(None, None, None),
+            find_codex_files_with_paths(None, None, None),
+        )
+    });
 
     let ide_found =
         files.ag2_client.is_some() || files.ide_client.is_some() || files.cli_client.is_some();
@@ -1919,6 +2350,12 @@ async fn run_startup_health_check(app: &AppHandle, shared: &AppState) {
     g.state.ag2_path_valid = files.ag2_client.is_some();
     g.state.ide_path_valid = files.ide_client.is_some();
     g.state.cli_path_valid = files.cli_client.is_some();
+    g.state.detected_codex_desktop_path = cfiles.desktop_client.as_ref().map(|p| p.display().to_string());
+    g.state.detected_codex_cli_path = cfiles.cli_client.as_ref().map(|p| p.display().to_string());
+    g.state.detected_codex_ide_path = cfiles.ide_client.as_ref().map(|p| p.display().to_string());
+    g.state.codex_desktop_path_valid = cfiles.desktop_client.is_some();
+    g.state.codex_cli_path_valid = cfiles.cli_client.is_some();
+    g.state.codex_ide_path_valid = cfiles.ide_client.is_some();
 
     if !report.issues.is_empty() {
         for iss in &report.issues {
@@ -2056,7 +2493,9 @@ async fn heal_tls_timeout(app: &AppHandle, shared: &AppState) -> Option<String> 
         {
             let mut g = shared.inner.lock().await;
             if let Some(ref bad_h) = active_dns {
-                g.tls_failed_hosts.insert(bad_h.to_lowercase());
+                if !bad_h.contains(' ') {
+                    g.tls_failed_hosts.insert(bad_h.to_lowercase());
+                }
             }
             if let Some(bad_oip) = g.relay.as_ref().and_then(|r| r.oauth_proxy_ip) {
                 g.tls_failed_ips.insert(bad_oip);
@@ -2134,16 +2573,46 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
             continue;
         }
 
-        let (gui_ok, cli_ok, ls_ok) = tokio::task::spawn_blocking(is_antigravity_running)
+        let (gui_ok, cli_ok, ls_ok, codex_ok) = tokio::task::spawn_blocking(detect_running_clients)
             .await
-            .unwrap_or((false, false, false));
+            .unwrap_or((false, false, false, false));
         let ag_any = gui_ok || cli_ok;
 
-        let (ping_ms, oauth_ms) = if ag_any {
-            tokio::join!(probe_antigravity_endpoint(), probe_oauth_tls())
-        } else {
-            (None, None)
+        let (ag_proxy_port, codex_proxy_port) = {
+            let g = shared.inner.lock().await;
+            if g.last_vpn_key.is_empty() {
+                (g.state.ag_proxy_port, g.web_proxy.as_ref().map(|w| w.proxy_port))
+            } else {
+                (None, None)
+            }
         };
+        let need_codex_probe = codex_ok
+            || (codex_proxy_port.is_some()
+                && shared.inner.lock().await.state.codex_last_response_at.is_none());
+
+        let (ping_ms, oauth_ms, codex_ms) = tokio::join!(
+            async {
+                if ag_any {
+                    probe_antigravity_endpoint().await
+                } else {
+                    None
+                }
+            },
+            async {
+                if ag_any {
+                    probe_oauth_tls().await
+                } else {
+                    None
+                }
+            },
+            async {
+                if need_codex_probe {
+                    probe_codex_endpoint(codex_proxy_port).await
+                } else {
+                    None
+                }
+            }
+        );
 
         // Offline / sleep-wake false-positive guard: if BOTH AI API & OAuth fail, confirm basic internet before counting strikes!
         let internet_ok = if ag_any && ping_ms.is_none() && oauth_ms.is_none() {
@@ -2162,6 +2631,12 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
             let mut g = shared.inner.lock().await;
             g.state.ag_running = ag_any;
             g.state.ls_running = ls_ok;
+            g.state.codex_running = codex_ok;
+            g.state.codex_proxy_port = codex_proxy_port;
+            if let Some(ms) = codex_ms {
+                g.state.codex_last_response_at = Some(Local::now().format("%H:%M:%S").to_string());
+                g.state.codex_last_response_ms = Some(ms);
+            }
             if let Some(ms) = ping_ms {
                 g.state.last_response_at = Some(Local::now().format("%H:%M:%S").to_string());
                 g.state.last_response_ms = Some(ms);
@@ -2170,7 +2645,11 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
                     g.state.health.network_ok = true;
                     g.state.health.recompute_summary();
                 }
-            } else if ag_any && internet_ok && relay_active && last_vpn_key.is_empty() && smart_dns_enabled {
+            } else if ag_any
+                && internet_ok
+                && last_vpn_key.is_empty()
+                && ((relay_active && smart_dns_enabled) || ag_proxy_port.is_some())
+            {
                 g.consecutive_ping_fails = g.consecutive_ping_fails.saturating_add(1);
                 if g.consecutive_ping_fails >= 3 {
                     g.consecutive_ping_fails = 0;
@@ -2402,72 +2881,231 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
                 }
             } else if need_geo_reprobe && fresh_vpn_key.is_empty() {
                 let _ = switch_network_with_freeze(&app, &shared, SwitchReason::GeoBlocked(fresh_active_dns), false).await;
-            } else if web_ai_on && fresh_vpn_key.is_empty() {
-                // Ensure WARP/PAC Web-AI proxy stays up and heal any missing route slots every 90s.
-                let check_ctx = {
-                    let mut g = shared.inner.lock().await;
-                    let due = g
-                        .last_web_ai_check
-                        .map(|t| t.elapsed() >= Duration::from_secs(90))
-                        .unwrap_or(true);
-                    if due {
-                        g.last_web_ai_check = Some(Instant::now());
-                        match g.web_proxy.as_ref() {
-                            None => Some(None),
-                            Some(wp) if !wp.is_warp_alive() => Some(None),
-                            Some(wp) => {
-                                let r = wp.routes();
-                                if r.web.is_none() || r.gemini.is_none() || r.notebook.is_none() {
-                                    Some(Some((
-                                        wp.proxy_port,
-                                        wp.probe_secret().to_string(),
-                                        wp.warp_port.is_some(),
-                                        g.relay.as_ref().and_then(|x| x.primary_proxy_ip),
-                                        r,
-                                    )))
+            } else if fresh_vpn_key.is_empty() {
+                // 1) Stalled/crashed `usque.exe` auto-restart (e.g. after Windows sleep or Wi-Fi change):
+                //    if WARP failed 2+ connects in a row or exited, immediately restart `usque` + hot pool!
+                let warp_stalled = {
+                    let g = shared.inner.lock().await;
+                    g.state.config.custom_proxy_url.is_none()
+                        && g.web_proxy.as_ref().is_some_and(|w| {
+                            !w.is_vpn_passthrough() && (!w.is_warp_alive() || w.warp_fail_streak() >= 2)
+                        })
+                };
+                if warp_stalled && has_basic_internet().await {
+                    {
+                        let mut g = shared.inner.lock().await;
+                        push_log(&mut g, "[WARP] Туннель usque завис/отвалился (сон или смена сети) — авто-перезапуск...");
+                        emit_state(&app, &g.state);
+                    }
+                    stop_web_proxy_async(Some(&app), &shared).await;
+                    sync_web_proxy(&app, &shared).await;
+                    let is_ag_warp = shared.inner.lock().await.state.config.ag_transport == "warp";
+                    if is_ag_warp {
+                        let _ = setup_network_route(&app, &shared, false, false, None, true).await;
+                    }
+                } else {
+                    // 2) Proactive 60s background check of the active Antigravity WARP node BEFORE user hits an error!
+                    let ag_check_ctx = {
+                        let mut g = shared.inner.lock().await;
+                        let due = g.state.config.ag_transport == "warp"
+                            && g.state.config.custom_proxy_url.is_none()
+                            && g.state.ag_proxy_port.is_some()
+                            && g.last_ag_warp_check
+                                .map(|t| t.elapsed() >= Duration::from_secs(60))
+                                .unwrap_or(true);
+                        if due {
+                            g.last_ag_warp_check = Some(Instant::now());
+                            g.web_proxy.as_ref().and_then(|wp| {
+                                let pool = wp.ag_pool();
+                                let cur = pool.first().copied().or(wp.routes().antigravity)?;
+                                Some((
+                                    wp.proxy_port,
+                                    wp.probe_secret().to_string(),
+                                    wp.warp_port.is_some(),
+                                    cur,
+                                    pool,
+                                ))
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((port, secret, has_warp, cur_target, cur_pool)) = ag_check_ctx {
+                        if has_basic_internet().await
+                            && probe_antigravity_node_health(port, &secret, cur_target)
+                                .await
+                                .is_none()
+                        {
+                            // Active WARP node degraded or got geo-400'd: silently rotate to healthy backup or re-probe pool!
+                            let mut banned = HashSet::new();
+                            banned.insert(cur_target.ip);
+                            let mut next_pool: Vec<_> = cur_pool
+                                .into_iter()
+                                .filter(|r| r.ip != cur_target.ip)
+                                .collect();
+                            if next_pool.len() < 2 {
+                                let fresh = probe_antigravity_pool(port, &secret, has_warp, None, &banned).await;
+                                for r in fresh {
+                                    if !next_pool.iter().any(|x| x.ip == r.ip) {
+                                        next_pool.push(r);
+                                    }
+                                }
+                            }
+                            if let Some(&winner) = next_pool.first() {
+                                let extras = next_pool.len().saturating_sub(1);
+                                let label = if winner.via_warp {
+                                    if extras > 0 {
+                                        format!("WARP MASQUE ({} · +{})", winner.ip, extras)
+                                    } else {
+                                        format!("WARP MASQUE ({})", winner.ip)
+                                    }
                                 } else {
-                                    None
+                                    format!("WARP Split ({})", winner.ip)
+                                };
+                                let mut g = shared.inner.lock().await;
+                                if let Some(wp) = g.web_proxy.as_ref() {
+                                    wp.set_ag_pool(next_pool);
+                                    wp.reset_ag_tunnels();
+                                }
+                                g.state.network_mode = label.clone();
+                                g.state.active_dns = Some(label.clone());
+                                push_log(
+                                    &mut g,
+                                    format!(
+                                        "[WARP] Фоновая проверка: {} деградировал → тихое переключение на {}",
+                                        cur_target.ip, label
+                                    ),
+                                );
+                                emit_state(&app, &g.state);
+                            }
+                        }
+                    }
+
+                    // 2b) Proactive 60s Codex WARP pool check / empty-pool recovery (detects OpenAI WAF 403 or dead nodes).
+                    let codex_check_ctx = {
+                        let mut g = shared.inner.lock().await;
+                        let due = g.state.config.custom_proxy_url.is_none()
+                            && g.last_codex_warp_check
+                                .map(|t| t.elapsed() >= Duration::from_secs(60))
+                                .unwrap_or(true);
+                        if due {
+                            g.last_codex_warp_check = Some(Instant::now());
+                            g.web_proxy.as_ref().map(|wp| {
+                                (
+                                    wp.proxy_port,
+                                    wp.probe_secret().to_string(),
+                                    wp.warp_port.is_some(),
+                                    wp.codex_pool(),
+                                )
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((port, secret, has_warp, cur_pool)) = codex_check_ctx {
+                        if has_basic_internet().await {
+                            let bad_top = match cur_pool.first().copied() {
+                                None => Some(None),
+                                Some(top) => {
+                                    if probe_codex_node_health(port, &secret, top).await.is_none() {
+                                        Some(Some(top.ip))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(bad_ip_opt) = bad_top {
+                                let mut next_pool: Vec<_> = cur_pool
+                                    .into_iter()
+                                    .filter(|r| bad_ip_opt.map(|b| r.ip != b).unwrap_or(true))
+                                    .collect();
+                                if next_pool.len() < 2 {
+                                    let fresh = probe_codex_pool(port, &secret, has_warp).await;
+                                    for r in fresh {
+                                        if bad_ip_opt.map(|b| r.ip != b).unwrap_or(true)
+                                            && !next_pool.iter().any(|x| x.ip == r.ip)
+                                        {
+                                            next_pool.push(r);
+                                        }
+                                    }
+                                }
+                                if let Some(&winner) = next_pool.first() {
+                                    let mut g = shared.inner.lock().await;
+                                    if let Some(wp) = g.web_proxy.as_ref() {
+                                        wp.set_codex_pool(next_pool);
+                                    }
+                                    if let Some(bad_ip) = bad_ip_opt {
+                                        push_log(
+                                            &mut g,
+                                            format!(
+                                                "[WARP] Codex: узел {} деградировал/403 → переключён на {}",
+                                                bad_ip, winner.ip
+                                            ),
+                                        );
+                                        emit_state(&app, &g.state);
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        None
                     }
-                };
-                if let Some(opt_info) = check_ctx {
-                    if has_basic_internet().await {
-                        match opt_info {
-                            None => {
-                                let warp_died = {
-                                    let g = shared.inner.lock().await;
-                                    g.web_proxy.as_ref().is_some_and(|w| !w.is_warp_alive())
-                                };
-                                if warp_died {
-                                    {
-                                        let mut g = shared.inner.lock().await;
-                                        push_log(&mut g, "[Веб-ИИ] Процесс WARP завершился — перезапуск...");
-                                        emit_state(&app, &g.state);
+
+                    // 3) Ensure Web-AI routes stay up every 90s when Web-AI is enabled.
+                    if web_ai_on {
+                        let check_ctx = {
+                            let mut g = shared.inner.lock().await;
+                            let due = g
+                                .last_web_ai_check
+                                .map(|t| t.elapsed() >= Duration::from_secs(90))
+                                .unwrap_or(true);
+                            if due {
+                                g.last_web_ai_check = Some(Instant::now());
+                                match g.web_proxy.as_ref() {
+                                    None => Some(None),
+                                    Some(wp) if !wp.is_warp_alive() => Some(None),
+                                    Some(wp) => {
+                                        let r = wp.routes();
+                                        if r.web.is_none() || r.gemini.is_none() || r.notebook.is_none() {
+                                            Some(Some((
+                                                wp.proxy_port,
+                                                wp.probe_secret().to_string(),
+                                                wp.warp_port.is_some(),
+                                                g.relay.as_ref().and_then(|x| x.primary_proxy_ip),
+                                                r,
+                                            )))
+                                        } else {
+                                            None
+                                        }
                                     }
-                                    stop_web_proxy_async(Some(&app), &shared).await;
                                 }
-                                sync_web_proxy(&app, &shared).await;
+                            } else {
+                                None
                             }
-                            Some((port, secret, has_warp, pref_ip, cur)) => {
-                                let empty = HashSet::new();
-                                let need = (cur.web.is_none(), cur.gemini.is_none(), cur.notebook.is_none());
-                                let probed = probe_web_proxy_routes(port, &secret, has_warp, pref_ip, &empty, need).await;
-                                let merged = WebProxyRoutes {
-                                    web: cur.web.or(probed.web),
-                                    gemini: cur.gemini.or(probed.gemini),
-                                    notebook: cur.notebook.or(probed.notebook),
-                                };
-                                if merged != cur {
-                                    let mut g = shared.inner.lock().await;
-                                    if let Some(wp) = g.web_proxy.as_ref() {
-                                        wp.set_routes(merged);
-                                        g.state.web_proxy_mode = Some(wp.mode_label().into());
-                                        push_log(&mut g, format!("[Веб-ИИ] Обновлены маршруты: {}", merged.summary()));
-                                        emit_state(&app, &g.state);
+                        };
+                        if let Some(opt_info) = check_ctx {
+                            if has_basic_internet().await {
+                                match opt_info {
+                                    None => {
+                                        sync_web_proxy(&app, &shared).await;
+                                    }
+                                    Some((port, secret, has_warp, pref_ip, cur)) => {
+                                        let empty = HashSet::new();
+                                        let need = (cur.web.is_none(), cur.gemini.is_none(), cur.notebook.is_none());
+                                        let probed = probe_web_proxy_routes(port, &secret, has_warp, pref_ip, &empty, need).await;
+                                        let merged = WebProxyRoutes {
+                                            antigravity: cur.antigravity,
+                                            web: cur.web.or(probed.web),
+                                            gemini: cur.gemini.or(probed.gemini),
+                                            notebook: cur.notebook.or(probed.notebook),
+                                        };
+                                        if merged != cur {
+                                            let mut g = shared.inner.lock().await;
+                                            if let Some(wp) = g.web_proxy.as_ref() {
+                                                wp.set_routes(merged);
+                                                g.state.web_proxy_mode = Some(wp.mode_label().into());
+                                                push_log(&mut g, format!("[Веб-ИИ] Обновлены маршруты: {}", merged.summary()));
+                                                emit_state(&app, &g.state);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2513,6 +3151,7 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
                         ag2_p.as_deref(),
                         ide_p.as_deref(),
                         cli_p.as_deref(),
+                        None,
                     );
                 })
                 .await;
@@ -2911,11 +3550,12 @@ async fn install_app_update(app: AppHandle, shared: State<'_, AppState>) -> Resu
         if bytes.len() < 1024 || &bytes[..2] != b"MZ" {
             return Err("Скачанный файл не является корректным Windows .exe".into());
         }
-        if let Some(ref expected) = info.expected_sha256 {
-            let actual = sha256_hex(&bytes);
-            if actual != *expected {
-                return Err("Контрольная сумма SHA-256 обновления не совпала!".into());
-            }
+        let Some(ref expected) = info.expected_sha256 else {
+            return Err("В релизе отсутствует контрольная сумма SHA-256 — скачайте обновление вручную".into());
+        };
+        let actual = sha256_hex(&bytes);
+        if actual != *expected {
+            return Err("Контрольная сумма SHA-256 обновления не совпала!".into());
         }
         let safe_ver: String = info
             .version
@@ -3041,6 +3681,27 @@ async fn launch_antigravity(app: AppHandle, shared: State<'_, AppState>) -> Resu
     let s = shared.inner().clone();
     tokio::spawn(async move {
         run_full_launch(&app, &s, true).await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn launch_codex(app: AppHandle, shared: State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut g = shared.inner.lock().await;
+        if g.state.running_task {
+            return Err("Запуск уже выполняется".into());
+        }
+        if !g.state.config.has_codex_launch_target() {
+            return Err("Сначала выберите клиент во вкладке «Codex»".into());
+        }
+        g.state.running_task = true;
+        g.state.task_label = "Подготовка сети для Codex...".into();
+        emit_state(&app, &g.state);
+    }
+    let s = shared.inner().clone();
+    tokio::spawn(async move {
+        run_codex_launch(&app, &s).await;
     });
     Ok(())
 }
@@ -3172,6 +3833,24 @@ async fn pick_ag_path(shared: State<'_, AppState>, target: String) -> Result<Opt
                 .clone()
                 .or_else(|| g.state.detected_cli_path.clone())
                 .or_else(|| g.state.detected_ag2_path.clone()),
+            "codex_desktop" => g
+                .state
+                .config
+                .codex_desktop_path
+                .clone()
+                .or_else(|| g.state.detected_codex_desktop_path.clone()),
+            "codex_cli" => g
+                .state
+                .config
+                .codex_cli_path
+                .clone()
+                .or_else(|| g.state.detected_codex_cli_path.clone()),
+            "codex_ide" => g
+                .state
+                .config
+                .codex_ide_path
+                .clone()
+                .or_else(|| g.state.detected_codex_ide_path.clone()),
             _ => g
                 .state
                 .config
@@ -3183,6 +3862,9 @@ async fn pick_ag_path(shared: State<'_, AppState>, target: String) -> Result<Opt
     let title = match target.as_str() {
         "ag2" => "Выберите Antigravity 2.0 (Antigravity.exe)",
         "cli" => "Выберите Antigravity CLI (agy.exe)",
+        "codex_desktop" => "Выберите Codex Desktop (Codex.exe)",
+        "codex_cli" => "Выберите Codex CLI (codex.exe / codex.cmd)",
+        "codex_ide" => "Выберите IDE для Codex (Code.exe / Cursor.exe)",
         _ => "Выберите Antigravity IDE (Antigravity IDE.exe)",
     };
     let picked = tokio::task::spawn_blocking(move || {
@@ -3382,9 +4064,10 @@ async fn select_best_dns(app: AppHandle, shared: State<'_, AppState>, url: Strin
             .iter()
             .find(|r| r.url == url)
             .and_then(|r| r.bootstrap_ip.clone());
+        g.state.config.ag_transport = "smart_dns".into();
         g.state.config.best_doh_url = Some(url.clone());
         g.state.config.best_doh_bootstrap_ip = bip;
-        push_log(&mut g, format!("Вручную выбран приоритетный DNS: {}", selected_host));
+        push_log(&mut g, format!("Вручную выбран приоритетный DNS: {} (режим Smart DNS)", selected_host));
         g.state.config.clone()
     };
     save_config_bg(cfg_to_save).await?;
@@ -3399,6 +4082,21 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     if !matches!(new_cfg.vpn_mtu, 1280 | 1380 | 1420) {
         new_cfg.vpn_mtu = 1380;
     }
+    if !matches!(new_cfg.ag_transport.as_str(), "warp" | "smart_dns") {
+        new_cfg.ag_transport = "warp".into();
+    }
+    new_cfg.custom_proxy_url = match new_cfg.custom_proxy_url {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                parse_custom_proxy(trimmed)?;
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
     let clean_path = |v: Option<String>, label: &str| -> Result<Option<String>, String> {
         let Some(raw) = v else { return Ok(None) };
         let trimmed = raw.trim().trim_matches('"').trim().to_string();
@@ -3413,27 +4111,40 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     new_cfg.ag2_path = clean_path(new_cfg.ag2_path, "Antigravity 2.0")?;
     new_cfg.ide_path = clean_path(new_cfg.ide_path, "Antigravity IDE")?;
     new_cfg.cli_path = clean_path(new_cfg.cli_path, "Antigravity CLI")?;
+    new_cfg.codex_desktop_path = clean_path(new_cfg.codex_desktop_path, "Codex Desktop")?;
+    new_cfg.codex_cli_path = clean_path(new_cfg.codex_cli_path, "Codex CLI")?;
+    new_cfg.codex_ide_path = clean_path(new_cfg.codex_ide_path, "Codex IDE")?;
 
     let _cfg_guard = shared.config_lock.lock().await;
 
     let (
         prev_autostart,
         prev_smart_dns,
+        prev_ag_transport,
+        prev_custom_proxy,
         prev_web_ai,
         prev_mtu,
         prev_ag2_path,
         prev_ide_path,
         prev_cli_path,
+        prev_cd_path,
+        prev_cc_path,
+        prev_ci_path,
     ) = {
         let g = shared.inner.lock().await;
         (
             g.state.config.auto_start_windows,
             g.state.config.smart_dns_enabled,
+            g.state.config.ag_transport.clone(),
+            g.state.config.custom_proxy_url.clone(),
             g.state.config.web_ai_enabled,
             g.state.config.vpn_mtu,
             g.state.config.ag2_path.clone(),
             g.state.config.ide_path.clone(),
             g.state.config.cli_path.clone(),
+            g.state.config.codex_desktop_path.clone(),
+            g.state.config.codex_cli_path.clone(),
+            g.state.config.codex_ide_path.clone(),
         )
     };
 
@@ -3450,6 +4161,8 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         let g = shared.inner.lock().await;
         let mut merged = g.state.config.clone();
         merged.smart_dns_enabled = new_cfg.smart_dns_enabled;
+        merged.ag_transport = new_cfg.ag_transport.clone();
+        merged.custom_proxy_url = new_cfg.custom_proxy_url.clone();
         merged.web_ai_enabled = new_cfg.web_ai_enabled;
         merged.auto_start_windows = new_cfg.auto_start_windows;
         merged.auto_patch_and_launch = new_cfg.auto_patch_and_launch;
@@ -3465,6 +4178,12 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         merged.launch_ag2 = new_cfg.launch_ag2;
         merged.launch_ide = new_cfg.launch_ide;
         merged.launch_cli = new_cfg.launch_cli;
+        merged.codex_desktop_path = new_cfg.codex_desktop_path.clone();
+        merged.codex_cli_path = new_cfg.codex_cli_path.clone();
+        merged.codex_ide_path = new_cfg.codex_ide_path.clone();
+        merged.launch_codex_desktop = new_cfg.launch_codex_desktop;
+        merged.launch_codex_cli = new_cfg.launch_codex_cli;
+        merged.launch_codex_ide = new_cfg.launch_codex_ide;
         merged
     };
 
@@ -3483,12 +4202,17 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         .store(cfg_to_save.notifications_enabled, Ordering::Relaxed);
 
     let smart_dns_changed = cfg_to_save.smart_dns_enabled != prev_smart_dns;
+    let transport_changed = cfg_to_save.ag_transport != prev_ag_transport;
+    let custom_proxy_changed = cfg_to_save.custom_proxy_url != prev_custom_proxy;
     let web_ai_changed = cfg_to_save.web_ai_enabled != prev_web_ai;
     let mtu_changed = cfg_to_save.vpn_mtu != prev_mtu && cfg_to_save.auto_mtu;
     let new_mtu = cfg_to_save.vpn_mtu;
     let paths_changed = cfg_to_save.ag2_path != prev_ag2_path
         || cfg_to_save.ide_path != prev_ide_path
         || cfg_to_save.cli_path != prev_cli_path;
+    let codex_paths_changed = cfg_to_save.codex_desktop_path != prev_cd_path
+        || cfg_to_save.codex_cli_path != prev_cc_path
+        || cfg_to_save.codex_ide_path != prev_ci_path;
 
     {
         let mut g = shared.inner.lock().await;
@@ -3507,7 +4231,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     }
     drop(_cfg_guard);
 
-    if paths_changed {
+    if paths_changed || codex_paths_changed {
         refresh_detected_paths(&app, shared.inner()).await;
     }
 
@@ -3524,7 +4248,14 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         }
     }
 
-    if smart_dns_changed {
+    if transport_changed || custom_proxy_changed {
+        let _ = setup_network_route(&app, shared.inner(), false, false, None, true).await;
+        let _ = tokio::task::spawn_blocking(|| {
+            flush_dns_cache();
+            reset_all_antigravity_external_tcp()
+        })
+        .await;
+    } else if smart_dns_changed {
         let smart_dns_live = shared.inner.lock().await.state.config.smart_dns_enabled;
         if !smart_dns_live {
             let _net_guard = shared.net_lock.lock().await;
@@ -3637,6 +4368,7 @@ async fn check_web_ai_now(app: AppHandle, shared: State<'_, AppState>) -> Result
         )
         .await;
         let next = WebProxyRoutes {
+            antigravity: cur.antigravity,
             web: if web_failed { probed.web.or(cur.web) } else { cur.web.or(probed.web) },
             gemini: if gem_failed { probed.gemini.or(cur.gemini) } else { cur.gemini.or(probed.gemini) },
             notebook: if nb_failed { probed.notebook.or(cur.notebook) } else { cur.notebook.or(probed.notebook) },
@@ -3781,6 +4513,7 @@ fn main() {
         patch_status: "Не проверено".into(),
         network_mode: "Ожидание".into(),
         web_proxy_mode: None,
+        ag_proxy_port: None,
         active_dns: None,
         last_dns_error: None,
         last_auto_heal: None,
@@ -3791,6 +4524,16 @@ fn main() {
         ag2_path_valid: false,
         ide_path_valid: false,
         cli_path_valid: false,
+        codex_running: false,
+        codex_last_response_at: None,
+        codex_last_response_ms: None,
+        codex_proxy_port: None,
+        detected_codex_desktop_path: None,
+        detected_codex_cli_path: None,
+        detected_codex_ide_path: None,
+        codex_desktop_path_valid: false,
+        codex_cli_path_valid: false,
+        codex_ide_path_valid: false,
         health: HealthReport::default(),
         dns_results: Vec::new(),
         logs: vec!["LunaPatcher готов к работе".into()],
@@ -3817,6 +4560,8 @@ fn main() {
             last_dns_retry: None,
             dns_retry_backoff_secs: 30,
             last_web_ai_check: None,
+            last_ag_warp_check: None,
+            last_codex_warp_check: None,
             last_route_switch_at: None,
             retry_prompt_set_at: None,
             retry_prompt_log_total: 0,
@@ -4007,11 +4752,16 @@ fn main() {
                     }
                 });
 
-                let (has_target, web_ai_on) = {
+                let (has_target, start_proxy_on_boot) = {
                     let g = s_boot.inner.lock().await;
-                    (g.state.config.has_launch_target(), g.state.config.web_ai_enabled)
+                    (
+                        g.state.config.has_launch_target(),
+                        g.state.config.web_ai_enabled
+                            || g.state.config.ag_transport == "warp"
+                            || g.state.config.custom_proxy_url.is_some(),
+                    )
                 };
-                if web_ai_on {
+                if start_proxy_on_boot {
                     let app_w = app_handle.clone();
                     let s_w = s_boot.clone();
                     tokio::spawn(async move {
@@ -4021,6 +4771,40 @@ fn main() {
                 if auto_on_boot && has_target {
                     run_full_launch(&app_handle, &s_boot, false).await;
                 }
+
+                // Lightweight 2s process monitor: detects Antigravity/Codex open & full close almost instantly.
+                let app_proc = app_handle.clone();
+                let s_proc = s_boot.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        if s_proc.exiting.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let (gui_ok, cli_ok, ls_ok, codex_ok) =
+                            tokio::task::spawn_blocking(detect_running_clients)
+                                .await
+                                .unwrap_or((false, false, false, false));
+                        let ag_any = gui_ok || cli_ok;
+                        let mut g = s_proc.inner.lock().await;
+                        if g.state.running_task {
+                            continue;
+                        }
+                        if g.state.ag_running != ag_any
+                            || g.state.ls_running != ls_ok
+                            || g.state.codex_running != codex_ok
+                        {
+                            g.state.ag_running = ag_any;
+                            g.state.ls_running = ls_ok;
+                            g.state.codex_running = codex_ok;
+                            if !ag_any && g.state.retry_prompt.is_some() {
+                                g.state.retry_prompt = None;
+                                g.retry_prompt_set_at = None;
+                            }
+                            emit_state(&app_proc, &g.state);
+                        }
+                    }
+                });
 
                 watchdog_loop(app_handle, s_boot).await;
             });
@@ -4057,6 +4841,7 @@ fn main() {
             check_app_update,
             install_app_update,
             launch_antigravity,
+            launch_codex,
             apply_patches_now,
             benchmark_dns_now,
             repair_dns_now,
