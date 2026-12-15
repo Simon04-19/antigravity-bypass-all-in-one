@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { detectBrowserLang } from "./i18n";
 import "./Overlay.css";
 
 interface FreezeOverlayPayload {
@@ -19,12 +20,13 @@ declare global {
 
 const isTauriEnv = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+const isRuPreview = detectBrowserLang() === "ru";
 const previewPayload: FreezeOverlayPayload = {
   seq: 1,
   visible: true,
   phase: "freezing",
-  title: "Обнаружен VPN",
-  subtitle: "Перехожу в другой режим",
+  title: isRuPreview ? "Обнаружен VPN" : "VPN detected",
+  subtitle: isRuPreview ? "Перехожу в другой режим" : "Switching network mode",
 };
 
 const emptyPayload: FreezeOverlayPayload = {

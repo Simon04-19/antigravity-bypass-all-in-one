@@ -109,6 +109,80 @@ extern "system" {
     fn GetLastError() -> u32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    fn GetUserDefaultUILanguage() -> u16;
+    fn GetUserPreferredUILanguages(
+        dw_flags: u32,
+        pul_num_languages: *mut u32,
+        pwsz_languages_buffer: *mut u16,
+        pcch_languages_buffer: *mut u32,
+    ) -> i32;
+}
+
+const MUI_LANGUAGE_NAME: u32 = 0x0000_0008;
+const LANG_RUSSIAN_PRIMARY: u16 = 0x0019;
+
+fn classify_ui_lang_tag(tag: &str) -> &'static str {
+    let low = tag.trim().to_ascii_lowercase();
+    if low == "ru" || low.starts_with("ru-") || low.starts_with("ru_") {
+        "ru"
+    } else {
+        "en"
+    }
+}
+
+/// Accurately detects Windows Display Language via `GetUserPreferredUILanguages(MUI_LANGUAGE_NAME)`
+/// (the #1 UI display language in Windows Settings, NOT keyboard layout or date format),
+/// falling back to `GetUserDefaultUILanguage()`. Returns `"ru"` for Russian UI, `"en"` for US & all other locales.
+pub fn detect_system_language() -> &'static str {
+    unsafe {
+        let mut num_langs: u32 = 0;
+        let mut buf_len: u32 = 0;
+        if GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut num_langs,
+            std::ptr::null_mut(),
+            &mut buf_len,
+        ) != 0
+            && buf_len > 1
+            && buf_len <= 4096
+        {
+            let mut buf = vec![0u16; buf_len as usize];
+            if GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut num_langs,
+                buf.as_mut_ptr(),
+                &mut buf_len,
+            ) != 0
+                && num_langs > 0
+            {
+                let first_end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                if first_end > 0 {
+                    let first_tag = String::from_utf16_lossy(&buf[..first_end]);
+                    return classify_ui_lang_tag(&first_tag);
+                }
+            }
+        }
+        let primary = GetUserDefaultUILanguage() & 0x03FF;
+        if primary == LANG_RUSSIAN_PRIMARY {
+            "ru"
+        } else {
+            "en"
+        }
+    }
+}
+
+pub fn resolve_effective_language(configured: &str, detected: &str) -> &'static str {
+    match configured {
+        "ru" => "ru",
+        "en" => "en",
+        _ => {
+            if detected == "ru" {
+                "ru"
+            } else {
+                "en"
+            }
+        }
+    }
 }
 
 #[link(name = "bcrypt")]
@@ -375,12 +449,20 @@ pub fn ensure_dnscache_running() -> Result<bool, String> {
     Err("Не удалось запустить службу Dnscache".into())
 }
 
-/// Opens a native Windows file picker for selecting Antigravity 2.0 / IDE / CLI executables.
-pub fn pick_executable_dialog(owner_hwnd: isize, title: &str, initial_dir: Option<&str>) -> Option<String> {
+/// Opens a native Windows file picker for selecting Antigravity / Codex executables.
+pub fn pick_executable_dialog(
+    owner_hwnd: isize,
+    title: &str,
+    initial_dir: Option<&str>,
+    is_en: bool,
+) -> Option<String> {
     let mut file_buf = vec![0u16; 4096];
-    let filter: Vec<u16> = "Исполняемые файлы (*.exe;*.cmd)\0*.exe;*.cmd\0Все файлы (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter_str = if is_en {
+        "Executable files (*.exe;*.cmd)\0*.exe;*.cmd\0All files (*.*)\0*.*\0\0"
+    } else {
+        "Исполняемые файлы (*.exe;*.cmd)\0*.exe;*.cmd\0Все файлы (*.*)\0*.*\0\0"
+    };
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
     let title_w = to_wide_null(title);
     let init_w = initial_dir.and_then(|d| {
         let p = std::path::Path::new(d);
@@ -604,5 +686,32 @@ pub fn clear_windows_notification(main_hwnd: isize) {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &del);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_classification_defaults_global_locales_to_english() {
+        assert_eq!(classify_ui_lang_tag("en-US"), "en");
+        assert_eq!(classify_ui_lang_tag("en-GB"), "en");
+        assert_eq!(classify_ui_lang_tag("de-DE"), "en");
+        assert_eq!(classify_ui_lang_tag("fr-FR"), "en");
+        assert_eq!(classify_ui_lang_tag("ja-JP"), "en");
+        assert_eq!(classify_ui_lang_tag("zh-Hans-CN"), "en");
+        assert_eq!(classify_ui_lang_tag("pt-BR"), "en");
+        assert_eq!(classify_ui_lang_tag("uk-UA"), "en");
+        assert_eq!(classify_ui_lang_tag(""), "en");
+
+        assert_eq!(classify_ui_lang_tag("ru"), "ru");
+        assert_eq!(classify_ui_lang_tag("ru-RU"), "ru");
+        assert_eq!(classify_ui_lang_tag("RU-KZ"), "ru");
+
+        assert_eq!(resolve_effective_language("auto", "en"), "en");
+        assert_eq!(resolve_effective_language("auto", "ru"), "ru");
+        assert_eq!(resolve_effective_language("en", "ru"), "en");
+        assert_eq!(resolve_effective_language("ru", "en"), "ru");
     }
 }

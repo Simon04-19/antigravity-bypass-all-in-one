@@ -49,11 +49,17 @@ fn default_ag_transport() -> String {
     "warp".into()
 }
 
+fn default_language() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub smart_dns_enabled: bool,
     #[serde(default = "default_ag_transport")]
     pub ag_transport: String, // "warp" (WARP MASQUE + fallback Smart DNS) | "smart_dns"
+    #[serde(default = "default_language")]
+    pub language: String, // "auto" | "en" | "ru"
     #[serde(default)]
     pub custom_proxy_url: Option<String>,
     #[serde(default = "default_true")]
@@ -111,6 +117,7 @@ impl Default for AppConfig {
         Self {
             smart_dns_enabled: true,
             ag_transport: default_ag_transport(),
+            language: default_language(),
             custom_proxy_url: None,
             web_ai_enabled: true,
             best_doh_url: None,
@@ -218,6 +225,9 @@ impl AppConfig {
                 }
                 if !matches!(cfg.ag_transport.as_str(), "warp" | "smart_dns") {
                     cfg.ag_transport = default_ag_transport();
+                }
+                if !matches!(cfg.language.as_str(), "auto" | "en" | "ru") {
+                    cfg.language = default_language();
                 }
                 return cfg;
             }

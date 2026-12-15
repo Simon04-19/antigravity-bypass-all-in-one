@@ -533,7 +533,7 @@ button {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: visible;
   animation: fadeIn 0.18s var(--ease) both;
 }
 
@@ -1338,7 +1338,15 @@ button {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding-top: 6px;
+  padding-right: 10px;
+  padding-bottom: 6px;
+}
+
+.view > .scrollArea {
+  margin-right: -14px;
+  padding-right: 14px;
 }
 
 .scrollArea::-webkit-scrollbar {
@@ -1350,8 +1358,12 @@ button {
 }
 
 .scrollArea::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+.scrollArea::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
 }
 
 .dnsRow {
@@ -1479,6 +1491,10 @@ button {
   cursor: pointer;
 }
 
+.settingRow > :last-child {
+  flex-shrink: 0;
+}
+
 .mtuGroup {
   display: inline-flex;
   align-items: center;
@@ -1487,6 +1503,7 @@ button {
   border-radius: 5px;
   background: var(--bg-side);
   border: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .mtuBtn {
@@ -1495,6 +1512,7 @@ button {
   border-radius: 3px;
   font-size: 10px;
   color: var(--text-muted);
+  white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease;
 }
 

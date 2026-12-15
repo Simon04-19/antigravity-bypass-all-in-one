@@ -37,6 +37,14 @@ import {
   IconZap,
 } from "./components/Icons";
 import "./App.css";
+import {
+  detectBrowserLang,
+  localizeBackendText,
+  resolveLang,
+  STRINGS,
+  type Lang,
+  type LangSetting,
+} from "./i18n";
 
 type Page = "overview" | "antigravity" | "webai" | "dns" | "patches" | "settings" | "logs";
 type AppMode = "antigravity" | "codex";
@@ -45,6 +53,7 @@ type EditionKey = "ag2" | "ide" | "cli" | "codex_desktop" | "codex_cli" | "codex
 interface AppConfig {
   smart_dns_enabled: boolean;
   ag_transport: "warp" | "smart_dns";
+  language: LangSetting;
   custom_proxy_url: string | null;
   web_ai_enabled: boolean;
   best_doh_url: string | null;
@@ -123,6 +132,8 @@ interface UpdateInfo {
 
 interface UiState {
   app_version: string;
+  detected_language?: Lang;
+  effective_language?: Lang;
   update_available: UpdateInfo | null;
   updating_app: boolean;
   running_task: boolean;
@@ -163,19 +174,20 @@ interface UiState {
 
 const isTauriEnv = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-const NAV_ITEMS: { id: Page; label: string; Icon: typeof IconHome }[] = [
-  { id: "overview", label: "Обзор", Icon: IconHome },
-  { id: "antigravity", label: "Antigravity", Icon: AntigravityLogo },
-  { id: "webai", label: "Веб-ИИ", Icon: IconSparkles },
-  { id: "dns", label: "Smart DNS", Icon: IconGlobe },
-  { id: "patches", label: "Патчи", Icon: IconShield },
-  { id: "settings", label: "Настройки", Icon: IconSliders },
-  { id: "logs", label: "Журнал", Icon: IconTerminal },
+const NAV_DEFS: { id: Page; key: "navOverview" | "navWebAi" | "navDns" | "navPatches" | "navSettings" | "navLogs" | null; Icon: typeof IconHome }[] = [
+  { id: "overview", key: "navOverview", Icon: IconHome },
+  { id: "antigravity", key: null, Icon: AntigravityLogo },
+  { id: "webai", key: "navWebAi", Icon: IconSparkles },
+  { id: "dns", key: "navDns", Icon: IconGlobe },
+  { id: "patches", key: "navPatches", Icon: IconShield },
+  { id: "settings", key: "navSettings", Icon: IconSliders },
+  { id: "logs", key: "navLogs", Icon: IconTerminal },
 ];
 
 const emptyConfig: AppConfig = {
   smart_dns_enabled: true,
   ag_transport: "warp",
+  language: "auto",
   custom_proxy_url: null,
   web_ai_enabled: true,
   best_doh_url: null,
@@ -228,7 +240,11 @@ function parseLog(raw: string) {
     low.includes("утечка") ||
     low.includes("недоступ") ||
     low.includes("не найден") ||
-    low.includes("заблокирован")
+    low.includes("заблокирован") ||
+    low.includes("error") ||
+    low.includes("failed") ||
+    low.includes("leak") ||
+    low.includes("blocked")
   ) {
     tone = "err";
   } else if (
@@ -236,7 +252,8 @@ function parseLog(raw: string) {
     low.includes("внимание") ||
     low.includes("нужен vpn") ||
     low.includes("предупрежд") ||
-    low.includes("сохраняется")
+    low.includes("сохраняется") ||
+    low.includes("warn")
   ) {
     tone = "warn";
   } else if (
@@ -246,7 +263,10 @@ function parseLog(raw: string) {
     low.includes("ответил") ||
     low.includes("применён") ||
     low.includes("восстановлен") ||
-    low.includes("готово")
+    low.includes("готово") ||
+    low.includes("patched") ||
+    low.includes("active") ||
+    low.includes("ready")
   ) {
     tone = "ok";
   }
@@ -305,8 +325,11 @@ function App() {
       return next;
     });
   };
+  const initialBrowserLang = detectBrowserLang();
   const [state, setState] = useState<UiState>({
-    app_version: "6.3.0",
+    app_version: "6.3.1",
+    detected_language: initialBrowserLang,
+    effective_language: initialBrowserLang,
     update_available: null,
     updating_app: false,
     running_task: false,
@@ -341,9 +364,18 @@ function App() {
     codex_ide_path_valid: false,
     health: emptyHealth,
     dns_results: [],
-    logs: ["Подключение к ядру LunaPatcher..."],
+    logs: [STRINGS[initialBrowserLang].connectingCore],
     config: emptyConfig,
   });
+
+  const detectedLang: Lang = state.detected_language ?? initialBrowserLang;
+  const lang: Lang = resolveLang(state.config.language, detectedLang);
+  const t = STRINGS[lang];
+  const bt = (s: string | null | undefined) => localizeBackendText(s, lang);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   const [dnsInput, setDnsInput] = useState("");
   const [proxyDraft, setProxyDraft] = useState("");
@@ -680,7 +712,7 @@ function App() {
     setProxyError(null);
     const trimmed = proxyDraft.trim();
     if (trimmed && !/^(socks5h?|http):\/\/.+:\d+$/i.test(trimmed)) {
-      setProxyError("Формат: socks5://host:port или http://user:pass@host:port");
+      setProxyError(t.customProxyFormatErr);
       return;
     }
     const nextVal = trimmed.length > 0 ? trimmed : null;
@@ -701,7 +733,7 @@ function App() {
     if (!trimmed) return;
     if (!isTauriEnv()) {
       if (!trimmed.startsWith("https://")) {
-        setDnsError("URL должен начинаться с https://");
+        setDnsError(t.urlMustStartHttps);
         return;
       }
       setState((prev) => {
@@ -825,12 +857,19 @@ function App() {
     }
   };
 
-  const activeNavIdx = NAV_ITEMS.findIndex((i) => i.id === page);
+  const navItems = NAV_DEFS.map((item) => ({
+    id: item.id,
+    label: item.key ? t[item.key] : "Antigravity",
+    Icon: item.Icon,
+  }));
+  const activeNavIdx = navItems.findIndex((i) => i.id === page);
   const busyNow = state.running_task || launchPending;
 
   const hasNetError =
     state.network_mode.includes("УТЕЧКА") ||
+    state.network_mode.includes("LEAK") ||
     state.network_mode.includes("Ошибка") ||
+    state.network_mode.includes("Error") ||
     state.network_mode.includes("Нужен VPN") ||
     state.network_mode.includes("недоступны") ||
     state.network_mode.includes("заблокированы");
@@ -839,11 +878,14 @@ function App() {
   const vpnClean = vpnActive && !hasNetError;
 
   const patchTone =
-    state.patch_status === "Применены"
+    state.patch_status === "Применены" || state.patch_status === "Applied"
       ? "ok"
-      : state.patch_status === "Ошибка" || state.patch_status === "Не найден"
+      : state.patch_status === "Ошибка" ||
+        state.patch_status === "Не найден" ||
+        state.patch_status === "Error" ||
+        state.patch_status === "Not found"
       ? "err"
-      : state.patch_status === "Не проверено"
+      : state.patch_status === "Не проверено" || state.patch_status === "Not checked"
       ? "muted"
       : "warn";
 
@@ -858,14 +900,14 @@ function App() {
     : "muted";
 
   const overallText = busyNow
-    ? state.task_label
+    ? bt(state.task_label)
     : !hasLaunchTarget
-    ? "Не выбран Antigravity"
+    ? t.noAgSelected
     : hasNetError
-    ? state.network_mode
+    ? bt(state.network_mode)
     : state.ag_running
-    ? "Успешно · Работает"
-    : "Не запущен";
+    ? t.okRunning
+    : t.notRunning;
 
   const isCodex = mode === "codex";
 
@@ -873,14 +915,14 @@ function App() {
   if (state.config.launch_ag2) selectedNames.push("2.0");
   if (state.config.launch_ide) selectedNames.push("IDE");
   if (state.config.launch_cli) selectedNames.push("CLI");
-  const launchTargetLabel = selectedNames.length > 0 ? selectedNames.join(" + ") : "Не выбран";
+  const launchTargetLabel = selectedNames.length > 0 ? selectedNames.join(" + ") : t.notSelected;
 
   const selectedCodexNames: string[] = [];
   if (state.config.launch_codex_desktop) selectedCodexNames.push("Desktop");
   if (state.config.launch_codex_cli) selectedCodexNames.push("CLI");
   if (state.config.launch_codex_ide) selectedCodexNames.push("IDE");
   const codexTargetLabel =
-    selectedCodexNames.length > 0 ? selectedCodexNames.join(" + ") : "Не выбран";
+    selectedCodexNames.length > 0 ? selectedCodexNames.join(" + ") : t.notSelected;
 
   const codexNetReady = vpnClean || Boolean(state.codex_proxy_port) || Boolean(state.web_proxy_mode);
   const codexTone = busyNow
@@ -894,29 +936,29 @@ function App() {
     : "muted";
 
   const codexOverallText = busyNow
-    ? state.task_label
+    ? bt(state.task_label)
     : !hasCodexLaunchTarget
-    ? "Не выбран клиент Codex"
+    ? t.noCodexSelected
     : vpnActive && hasNetError
-    ? "Утечка VPN (RU/BY)"
+    ? `${t.vpnLeak} (RU/BY)`
     : state.codex_running
-    ? "Успешно · Работает"
-    : "Не запущен";
+    ? t.okRunning
+    : t.notRunning;
 
   const codexResponseText = state.codex_last_response_at
-    ? `${state.codex_last_response_at} (${state.codex_last_response_ms ?? 0} мс)`
+    ? `${state.codex_last_response_at} (${state.codex_last_response_ms ?? 0} ${t.msUnit})`
     : codexNetReady
-    ? "Готов к проверке"
-    : "Нет ответа";
+    ? t.readyToCheck
+    : t.noResponse;
 
   const sideDotTone = isCodex ? codexTone : overallTone;
   const sideActiveNow = isCodex ? state.codex_running : state.ag_running;
 
   const aiResponseText = state.last_response_at
-    ? `${state.last_response_at} (${state.last_response_ms ?? 0} мс)`
+    ? `${state.last_response_at} (${state.last_response_ms ?? 0} ${t.msUnit})`
     : state.ag_running
-    ? "Ожидание ответа..."
-    : "Нет ответа";
+    ? t.waitingResponse
+    : t.noResponse;
 
   const editions: {
     key: EditionKey;
@@ -937,7 +979,7 @@ function App() {
       valid: state.ag2_path_valid,
       detected: state.detected_ag2_path,
       custom: state.config.ag2_path,
-      placeholder: state.detected_ag2_path ?? "Автопоиск Antigravity.exe",
+      placeholder: state.detected_ag2_path ?? t.autoFind("Antigravity.exe"),
       toggle: () => patchConfig((c) => ({ launch_ag2: !c.launch_ag2 })),
     },
     {
@@ -948,7 +990,7 @@ function App() {
       valid: state.ide_path_valid,
       detected: state.detected_ide_path,
       custom: state.config.ide_path,
-      placeholder: state.detected_ide_path ?? "Автопоиск Antigravity IDE.exe",
+      placeholder: state.detected_ide_path ?? t.autoFind("Antigravity IDE.exe"),
       toggle: () => patchConfig((c) => ({ launch_ide: !c.launch_ide })),
     },
     {
@@ -959,7 +1001,7 @@ function App() {
       valid: state.cli_path_valid,
       detected: state.detected_cli_path,
       custom: state.config.cli_path,
-      placeholder: state.detected_cli_path ?? "Автопоиск agy.exe",
+      placeholder: state.detected_cli_path ?? t.autoFind("agy.exe"),
       toggle: () => patchConfig((c) => ({ launch_cli: !c.launch_cli })),
     },
   ];
@@ -973,7 +1015,7 @@ function App() {
       valid: state.codex_desktop_path_valid,
       detected: state.detected_codex_desktop_path,
       custom: state.config.codex_desktop_path,
-      placeholder: state.detected_codex_desktop_path ?? "Автопоиск Codex.exe",
+      placeholder: state.detected_codex_desktop_path ?? t.autoFind("Codex.exe"),
       toggle: () => patchConfig((c) => ({ launch_codex_desktop: !c.launch_codex_desktop })),
     },
     {
@@ -984,7 +1026,7 @@ function App() {
       valid: state.codex_cli_path_valid,
       detected: state.detected_codex_cli_path,
       custom: state.config.codex_cli_path,
-      placeholder: state.detected_codex_cli_path ?? "Автопоиск codex.exe / codex.cmd",
+      placeholder: state.detected_codex_cli_path ?? t.autoFind("codex.exe / codex.cmd"),
       toggle: () => patchConfig((c) => ({ launch_codex_cli: !c.launch_codex_cli })),
     },
     {
@@ -995,7 +1037,7 @@ function App() {
       valid: state.codex_ide_path_valid,
       detected: state.detected_codex_ide_path,
       custom: state.config.codex_ide_path,
-      placeholder: state.detected_codex_ide_path ?? "Автопоиск Code.exe / Cursor.exe",
+      placeholder: state.detected_codex_ide_path ?? t.autoFind("Code.exe / Cursor.exe"),
       toggle: () => patchConfig((c) => ({ launch_codex_ide: !c.launch_codex_ide })),
     },
   ];
@@ -1013,9 +1055,9 @@ function App() {
           <div className="editionRight">
             <span
               className={`pathBadge ${ed.valid ? "ok" : ed.checked ? "err" : "muted"}`}
-              title={ed.detected ?? "Не найдено автоматически"}
+              title={ed.detected ?? t.notAutoFoundTip}
             >
-              {ed.valid ? "Найден" : "Не найден"}
+              {ed.valid ? t.found : t.notFound}
             </span>
             <Toggle checked={ed.checked} onChange={ed.toggle} />
           </div>
@@ -1047,10 +1089,10 @@ function App() {
             className="btnSecondary pathPickBtn"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => pickPath(ed.key)}
-            title={`Выбрать файл ${ed.title}`}
+            title={t.browseFileTip(ed.title)}
           >
             <IconFolder size={12} />
-            <span>Обзор</span>
+            <span>{t.browse}</span>
           </button>
           {showClear && (
             <button
@@ -1058,7 +1100,7 @@ function App() {
               className="iconBtn danger"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => clearPathDraft(ed.key)}
-              title="Сбросить на автопоиск"
+              title={t.resetToAutoTip}
             >
               <IconX size={12} />
             </button>
@@ -1088,15 +1130,15 @@ function App() {
           </span>
         </div>
         <div className="winControls">
-          <button type="button" className="winBtn" onClick={minimizeWindow} aria-label="Свернуть" title="Свернуть">
+          <button type="button" className="winBtn" onClick={minimizeWindow} aria-label={t.minimize} title={t.minimize}>
             <IconWinMinimize />
           </button>
           <button
             type="button"
             className="winBtn close"
             onClick={closeWindow}
-            aria-label="Закрыть"
-            title={state.config.minimize_to_tray ? "Свернуть в трей" : "Закрыть"}
+            aria-label={t.close}
+            title={state.config.minimize_to_tray ? t.minimizeToTrayTip : t.close}
           >
             <IconWinClose />
           </button>
@@ -1111,8 +1153,8 @@ function App() {
               type="button"
               className="sideToggleBtn"
               onClick={toggleSidebar}
-              aria-label={sidebarExpanded ? "Свернуть панель" : "Раскрыть панель"}
-              title={sidebarExpanded ? "Свернуть панель" : "Раскрыть панель"}
+              aria-label={sidebarExpanded ? t.collapseSidebar : t.expandSidebar}
+              title={sidebarExpanded ? t.collapseSidebar : t.expandSidebar}
             >
               <IconChevronRight size={12} />
             </button>
@@ -1120,7 +1162,7 @@ function App() {
 
           <nav className="navList">
             <div className="navIndicator" style={{ transform: `translateY(${Math.max(0, activeNavIdx) * 34}px)` }} />
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
+            {navItems.map(({ id, label, Icon }) => {
               const active = page === id;
               const isClientTab = id === "antigravity";
               const clientNeedsTarget = isCodex ? !hasCodexLaunchTarget : !hasLaunchTarget;
@@ -1153,18 +1195,18 @@ function App() {
                   {isClientTab && clientNeedsTarget && (
                     <span
                       className="dot warn"
-                      title={isCodex ? "Выберите клиент Codex" : "Выберите редакцию Antigravity"}
+                      title={isCodex ? t.chooseCodexTip : t.chooseAgTip}
                     />
                   )}
                   {id === "webai" &&
                     state.config.web_ai_enabled &&
                     (vpnClean || Boolean(state.web_proxy_mode)) && (
-                      <span className="dot ok" title={state.web_proxy_mode ?? "Обход Веб-ИИ активен"} />
+                      <span className="dot ok" title={bt(state.web_proxy_mode) || t.webAiActiveTip} />
                     )}
                   {id === "webai" && state.config.web_ai_enabled && vpnActive && hasNetError && (
-                    <span className="dot err" title={state.network_mode} />
+                    <span className="dot err" title={bt(state.network_mode)} />
                   )}
-                  {id === "dns" && hasNetError && <span className="dot err" title={state.last_dns_error ?? state.network_mode} />}
+                  {id === "dns" && hasNetError && <span className="dot err" title={bt(state.last_dns_error ?? state.network_mode)} />}
                   {id === "logs" && state.logs.length > 0 && <span className="navCount">{state.logs.length}</span>}
                 </button>
               );
@@ -1176,17 +1218,17 @@ function App() {
               type="button"
               className="tgLink"
               onClick={openTelegram}
-              title="Telegram-канал: https://t.me/LunaPatcherAG"
+              title={t.telegramTitle}
             >
               <IconTelegram size={12} />
               <span>@LunaPatcherAG</span>
             </button>
             <span
               className="sideState"
-              title={!sidebarExpanded ? (busyNow ? "Запуск" : sideActiveNow ? "Активен" : "Ожидание") : undefined}
+              title={!sidebarExpanded ? (busyNow ? t.sideLaunching : sideActiveNow ? t.sideActive : t.sideIdle) : undefined}
             >
               <span className={`dot ${sideDotTone} ${busyNow || sideActiveNow ? "pulse" : ""}`} />
-              <span>{busyNow ? "Запуск" : sideActiveNow ? "Активен" : "Ожидание"}</span>
+              <span>{busyNow ? t.sideLaunching : sideActiveNow ? t.sideActive : t.sideIdle}</span>
             </span>
           </div>
         </aside>
@@ -1194,8 +1236,8 @@ function App() {
         {/* Main Content Area — strict zero page scroll */}
         <main className="main">
           {actionError && (
-            <div className="errToast" title={actionError} onClick={() => setActionError(null)}>
-              <span>{actionError}</span>
+            <div className="errToast" title={bt(actionError)} onClick={() => setActionError(null)}>
+              <span>{bt(actionError)}</span>
               <IconX size={11} />
             </div>
           )}
@@ -1203,7 +1245,7 @@ function App() {
           {page === "overview" && (
             <div className="view" key="overview">
               <div className="modeSwitchWrap">
-                <div className={`modeSwitch ${isCodex ? "codex" : ""}`} role="tablist" aria-label="Выбор режима">
+                <div className={`modeSwitch ${isCodex ? "codex" : ""}`} role="tablist" aria-label={t.selectModeAria}>
                   <span className="modeSwitchThumb" aria-hidden="true" />
                   <button
                     type="button"
@@ -1238,12 +1280,12 @@ function App() {
                           <span className={`dot ${overallTone} ${busyNow || state.ag_running ? "pulse" : ""}`} />
                           <span>
                             {busyNow
-                              ? state.task_label
+                              ? bt(state.task_label)
                               : !hasLaunchTarget
-                              ? "Сначала выберите Antigravity для запуска"
+                              ? t.chooseAgFirst
                               : state.ag_running
-                              ? "Antigravity запущен"
-                              : `Готово · ${launchTargetLabel}`}
+                              ? t.agRunningTitle
+                              : t.readyWith(launchTargetLabel)}
                           </span>
                         </div>
                         <div className="heroTitle">Antigravity</div>
@@ -1259,17 +1301,17 @@ function App() {
                           className={`btnPrimary ${!hasLaunchTarget ? "locked" : ""}`}
                           onClick={launch}
                           disabled={busyNow || !hasLaunchTarget}
-                          title={!hasLaunchTarget ? "Выберите Antigravity 2.0, IDE или CLI во вкладке «Antigravity»" : undefined}
+                          title={!hasLaunchTarget ? t.chooseAgBtnTip : undefined}
                         >
                           {busyNow ? (
                             <>
                               <IconSpinner size={13} className="spin" />
-                              <span>Выполнение...</span>
+                              <span>{t.running}</span>
                             </>
                           ) : (
                             <>
                               <IconPlay size={12} />
-                              <span>{state.ag_running ? "Перезапустить" : "Запустить"}</span>
+                              <span>{state.ag_running ? t.restart : t.launch}</span>
                             </>
                           )}
                         </button>
@@ -1280,17 +1322,17 @@ function App() {
                             className="btnUpdate"
                             onClick={installUpdate}
                             disabled={updatingNow || state.updating_app}
-                            title={`Доступна новая версия ${state.update_available.tag} на GitHub — нажмите для автоматического обновления`}
+                            title={t.updateTip(state.update_available.tag)}
                           >
                             {updatingNow || state.updating_app ? (
                               <>
                                 <IconSpinner size={12} className="spin" />
-                                <span>Обновление...</span>
+                                <span>{t.updating}</span>
                               </>
                             ) : (
                               <>
                                 <IconDownload size={12} />
-                                <span>Обновить v{state.update_available.version}</span>
+                                <span>{t.updateTo(state.update_available.version)}</span>
                               </>
                             )}
                           </button>
@@ -1302,7 +1344,7 @@ function App() {
                             className="btnJump"
                             onClick={() => setPage("antigravity")}
                           >
-                            <span>Выбрать Antigravity</span>
+                            <span>{t.chooseAgBtn}</span>
                             <IconArrowRight size={12} />
                           </button>
                         ) : (
@@ -1313,10 +1355,10 @@ function App() {
                               style={{ height: 34 }}
                               onClick={repairDns}
                               disabled={repairingDns || busyNow}
-                              title="Сбросить NRPT/кэш DNS, проверить Dnscache и переподобрать DoH"
+                              title={t.repairDnsTip}
                             >
                               <IconWrench size={12} className={repairingDns ? "spin" : ""} />
-                              <span>{repairingDns ? "Починка..." : "Починить DNS"}</span>
+                              <span>{repairingDns ? t.repairing : t.repairDns}</span>
                             </button>
                           )
                         )}
@@ -1325,38 +1367,38 @@ function App() {
 
                     <div className="divider" />
 
-                    <div className="sectionLabel">Состояние</div>
+                    <div className="sectionLabel">{t.sectionStatus}</div>
                     <div className="kvTable">
                       <div className="kvRow">
-                        <span className="kvKey">Статус</span>
+                        <span className="kvKey">{t.status}</span>
                         <span className={`kvVal ${overallTone}`} title={overallText}>{overallText}</span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Последний ответ ИИ</span>
+                        <span className="kvKey">{t.lastAiResponse}</span>
                         <span className={`kvVal ${state.last_response_at ? "ok" : "muted"}`}>{aiResponseText}</span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Language Server</span>
+                        <span className="kvKey">{t.languageServer}</span>
                         <span className={`kvVal ${state.ls_running ? "ok" : "muted"}`}>
-                          {state.ls_running ? "Активен" : "Остановлен"}
+                          {state.ls_running ? t.active : t.stopped}
                         </span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Патчи</span>
-                        <span className={`kvVal ${patchTone}`}>{state.patch_status}</span>
+                        <span className="kvKey">{t.patches}</span>
+                        <span className={`kvVal ${patchTone}`}>{bt(state.patch_status)}</span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Сеть / DNS</span>
+                        <span className="kvKey">{t.networkDns}</span>
                         <span
                           className={`kvVal ${hasNetError ? "err" : state.ag_proxy_port ? "ok" : ""}`}
-                          title={state.last_dns_error ?? state.network_mode}
+                          title={bt(state.last_dns_error ?? state.network_mode)}
                         >
-                          {state.network_mode}
+                          {bt(state.network_mode)}
                         </span>
                       </div>
                       {state.config.web_ai_enabled && (
                         <div className="kvRow">
-                          <span className="kvKey">Веб-ИИ</span>
+                          <span className="kvKey">{t.webAi}</span>
                           <span
                             className={`kvVal ${
                               vpnActive && hasNetError
@@ -1365,18 +1407,18 @@ function App() {
                                 ? "ok"
                                 : "muted"
                             }`}
-                            title="ChatGPT, Claude, Gemini, NotebookLM, Grok, Copilot — работает через WARP MASQUE + системный PAC"
+                            title={t.webAiSummaryTip}
                           >
                             {vpnActive && hasNetError
-                              ? "Утечка VPN"
+                              ? t.vpnLeak
                               : vpnClean
-                              ? "Через VPN"
-                              : state.web_proxy_mode ?? "Запуск..."}
+                              ? t.viaVpn
+                              : bt(state.web_proxy_mode) || t.starting}
                           </span>
                         </div>
                       )}
                       <div className="kvRow">
-                        <span className="kvKey">Система</span>
+                        <span className="kvKey">{t.system}</span>
                         <span
                           className={`kvVal ${
                             state.health.issues.length === 0
@@ -1385,9 +1427,9 @@ function App() {
                               ? "err"
                               : "warn"
                           }`}
-                          title={state.health.issues.join(" · ") || "Dnscache OK · Порт 53 OK · Antigravity найден"}
+                          title={state.health.issues.map((x) => bt(x)).join(" · ") || t.systemOkTip}
                         >
-                          {state.health.summary}
+                          {bt(state.health.summary)}
                         </span>
                       </div>
                     </div>
@@ -1397,21 +1439,21 @@ function App() {
                         type="button"
                         className="dnsErrLink"
                         onClick={() => setPage("dns")}
-                        title={state.last_dns_error}
+                        title={bt(state.last_dns_error)}
                       >
                         <IconGlobe size={12} />
-                        <span>{state.last_dns_error}</span>
+                        <span>{bt(state.last_dns_error)}</span>
                       </button>
                     ) : state.retry_prompt ? (
-                      <div className="retryHint" title={state.retry_prompt}>
+                      <div className="retryHint" title={bt(state.retry_prompt)}>
                         <IconSparkles size={12} />
-                        <span>{state.retry_prompt}</span>
+                        <span>{bt(state.retry_prompt)}</span>
                       </div>
                     ) : (
                       state.last_auto_heal && (
-                        <div className="healNote" title={state.last_auto_heal}>
+                        <div className="healNote" title={bt(state.last_auto_heal)}>
                           <IconSparkles size={12} />
-                          <span>{state.last_auto_heal}</span>
+                          <span>{bt(state.last_auto_heal)}</span>
                         </div>
                       )
                     )}
@@ -1425,12 +1467,12 @@ function App() {
                           <span className={`dot ${codexTone} ${busyNow || state.codex_running ? "pulse" : ""}`} />
                           <span>
                             {busyNow
-                              ? state.task_label
+                              ? bt(state.task_label)
                               : !hasCodexLaunchTarget
-                              ? "Сначала выберите клиент Codex для запуска"
+                              ? t.chooseCodexFirst
                               : state.codex_running
-                              ? "Codex запущен"
-                              : `Готово · ${codexTargetLabel}`}
+                              ? t.codexRunningTitle
+                              : t.readyWith(codexTargetLabel)}
                           </span>
                         </div>
                         <div className="heroTitle">Codex</div>
@@ -1446,17 +1488,17 @@ function App() {
                           className={`btnPrimary ${!hasCodexLaunchTarget ? "locked" : ""}`}
                           onClick={launchCodex}
                           disabled={busyNow || !hasCodexLaunchTarget}
-                          title={!hasCodexLaunchTarget ? "Выберите Codex Desktop, CLI или IDE во вкладке «Codex»" : undefined}
+                          title={!hasCodexLaunchTarget ? t.chooseCodexBtnTip : undefined}
                         >
                           {busyNow ? (
                             <>
                               <IconSpinner size={13} className="spin" />
-                              <span>Выполнение...</span>
+                              <span>{t.running}</span>
                             </>
                           ) : (
                             <>
                               <IconPlay size={12} />
-                              <span>{state.codex_running ? "Перезапустить" : "Запустить"}</span>
+                              <span>{state.codex_running ? t.restart : t.launch}</span>
                             </>
                           )}
                         </button>
@@ -1467,10 +1509,10 @@ function App() {
                             className="btnUpdate"
                             onClick={installUpdate}
                             disabled={updatingNow || state.updating_app}
-                            title={`Доступна новая версия ${state.update_available.tag} на GitHub`}
+                            title={t.updateTipShort(state.update_available.tag)}
                           >
                             <IconDownload size={12} />
-                            <span>Обновить v{state.update_available.version}</span>
+                            <span>{t.updateTo(state.update_available.version)}</span>
                           </button>
                         )}
 
@@ -1480,7 +1522,7 @@ function App() {
                             className="btnJump"
                             onClick={() => setPage("antigravity")}
                           >
-                            <span>Выбрать Codex</span>
+                            <span>{t.chooseCodexBtn}</span>
                             <IconArrowRight size={12} />
                           </button>
                         )}
@@ -1489,50 +1531,50 @@ function App() {
 
                     <div className="divider" />
 
-                    <div className="sectionLabel">Состояние</div>
+                    <div className="sectionLabel">{t.sectionStatus}</div>
                     <div className="kvTable">
                       <div className="kvRow">
-                        <span className="kvKey">Статус</span>
+                        <span className="kvKey">{t.status}</span>
                         <span className={`kvVal ${codexTone}`} title={codexOverallText}>{codexOverallText}</span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Ответ OpenAI API</span>
+                        <span className="kvKey">{t.openaiApiResponse}</span>
                         <span className={`kvVal ${state.codex_last_response_at ? "ok" : "muted"}`}>{codexResponseText}</span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Транспорт</span>
+                        <span className="kvKey">{t.transport}</span>
                         <span className={`kvVal ${vpnActive && hasNetError ? "err" : codexNetReady ? "ok" : "muted"}`}>
                           {vpnActive && hasNetError
-                            ? "Утечка VPN"
+                            ? t.vpnLeak
                             : vpnClean
-                            ? "Через VPN"
-                            : state.web_proxy_mode ?? "Запуск при старте"}
+                            ? t.viaVpn
+                            : bt(state.web_proxy_mode) || t.startOnLaunch}
                         </span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Прокси Codex</span>
+                        <span className="kvKey">{t.codexProxy}</span>
                         <span className={`kvVal ${state.codex_proxy_port || vpnClean ? "ok" : "muted"}`}>
                           {vpnClean
-                            ? "Напрямую (VPN)"
+                            ? t.directVpn
                             : state.codex_proxy_port
                             ? `127.0.0.1:${state.codex_proxy_port} (selective)`
-                            : "Ожидание"}
+                            : t.waiting}
                         </span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Клиенты</span>
+                        <span className="kvKey">{t.clients}</span>
                         <span className={`kvVal ${hasCodexLaunchTarget ? "" : "warn"}`}>{codexTargetLabel}</span>
                       </div>
                       <div className="kvRow">
-                        <span className="kvKey">Бинарный патч</span>
-                        <span className="kvVal ok">Не требуется</span>
+                        <span className="kvKey">{t.binaryPatch}</span>
+                        <span className="kvVal ok">{t.notRequired}</span>
                       </div>
                     </div>
 
                     {vpnActive && hasNetError && (
-                      <div className="healNote" title={state.network_mode}>
+                      <div className="healNote" title={bt(state.network_mode)}>
                         <IconSparkles size={12} />
-                        <span>Утечка VPN (RU/BY) — смените сервер VPN</span>
+                        <span>{t.vpnLeakBanner}</span>
                       </div>
                     )}
                   </div>
@@ -1550,7 +1592,7 @@ function App() {
                     <div className="viewHeader">
                       <span className="viewTitle">Antigravity</span>
                       <span className={`viewMeta ${savedFlash ? "ok" : hasLaunchTarget ? "ok" : "warn"}`}>
-                        {savedFlash ? "Сохранено" : launchTargetLabel}
+                        {savedFlash ? t.saved : launchTargetLabel}
                       </span>
                     </div>
 
@@ -1560,19 +1602,17 @@ function App() {
 
                     <div className="agFooter">
                       {!hasLaunchTarget ? (
-                        <span className="agHint warn">
-                          Включите 2.0, IDE или CLI выше, чтобы разблокировать запуск и патч
-                        </span>
+                        <span className="agHint warn">{t.enableAgHint}</span>
                       ) : (
                         <>
-                          <span className="agHint ok">Запуск после патча: {launchTargetLabel}</span>
+                          <span className="agHint ok">{t.launchAfterPatch(launchTargetLabel)}</span>
                           <button
                             type="button"
                             className="btnSecondary"
                             style={{ height: 24, padding: "0 9px", fontSize: 10.5 }}
                             onClick={() => setPage("overview")}
                           >
-                            <span>К запуску</span>
+                            <span>{t.toLaunch}</span>
                             <IconArrowRight size={11} />
                           </button>
                         </>
@@ -1585,7 +1625,7 @@ function App() {
                     <div className="viewHeader">
                       <span className="viewTitle">Codex</span>
                       <span className={`viewMeta ${savedFlash ? "ok" : hasCodexLaunchTarget ? "ok" : "warn"}`}>
-                        {savedFlash ? "Сохранено" : codexTargetLabel}
+                        {savedFlash ? t.saved : codexTargetLabel}
                       </span>
                     </div>
 
@@ -1595,19 +1635,17 @@ function App() {
 
                     <div className="agFooter">
                       {!hasCodexLaunchTarget ? (
-                        <span className="agHint warn">
-                          Включите Desktop, CLI или IDE выше для запуска Codex через обход
-                        </span>
+                        <span className="agHint warn">{t.enableCodexHint}</span>
                       ) : (
                         <>
-                          <span className="agHint ok">Запуск через обход: {codexTargetLabel}</span>
+                          <span className="agHint ok">{t.launchViaBypass(codexTargetLabel)}</span>
                           <button
                             type="button"
                             className="btnSecondary"
                             style={{ height: 24, padding: "0 9px", fontSize: 10.5 }}
                             onClick={() => setPage("overview")}
                           >
-                            <span>К запуску</span>
+                            <span>{t.toLaunch}</span>
                             <IconArrowRight size={11} />
                           </button>
                         </>
@@ -1622,11 +1660,11 @@ function App() {
           {page === "webai" && (
             <div className="view" key="webai">
               <div className="viewHeader">
-                <span className="viewTitle">Веб-ИИ</span>
+                <span className="viewTitle">{t.webAi}</span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                   {state.web_proxy_mode && !vpnActive && (
-                    <span className="viewMeta ok" title="Активный транспорт для Веб-ИИ">
-                      {state.web_proxy_mode}
+                    <span className="viewMeta ok" title={t.activeWebAiTransportTip}>
+                      {bt(state.web_proxy_mode)}
                     </span>
                   )}
                   <button
@@ -1635,10 +1673,10 @@ function App() {
                     style={{ height: 24, padding: "0 9px", fontSize: 11 }}
                     onClick={checkWebAi}
                     disabled={probingWebAi}
-                    title="Проверить реальный HTTPS-доступ ко всем 6 Веб-ИИ прямо сейчас"
+                    title={t.checkWebAiTip}
                   >
                     <IconRadar size={12} className={probingWebAi ? "spin" : ""} />
-                    <span>{probingWebAi ? "Тест..." : "Проверить"}</span>
+                    <span>{probingWebAi ? t.testing : t.checkNow}</span>
                   </button>
                   <Toggle
                     checked={state.config.web_ai_enabled}
@@ -1649,7 +1687,7 @@ function App() {
 
               {state.config.web_ai_enabled && vpnActive && hasNetError && (
                 <div className="webAiNotice">
-                  <span>Утечка VPN (RU/BY) — смените сервер VPN</span>
+                  <span>{t.vpnLeakBanner}</span>
                 </div>
               )}
 
@@ -1673,7 +1711,7 @@ function App() {
                         key={svc.id}
                         className={`webAiRow ${state.config.web_ai_enabled ? "enabled" : ""}`}
                         onClick={() => openExternal(svc.url)}
-                        title={`Открыть ${svc.url} в браузере${probe ? ` · ${probe.detail}` : ""}`}
+                        title={`${t.openInBrowser(svc.url)}${probe ? ` · ${bt(probe.detail)}` : ""}`}
                       >
                         <div className="webAiRowLeft">
                           <span className={`dot ${dotTone}`} />
@@ -1683,23 +1721,23 @@ function App() {
                         <div className="webAiRowRight">
                           {probe ? (
                             probe.ok && probe.latency_ms !== null ? (
-                              <span className="webAiStat ok">{probe.latency_ms} мс</span>
+                              <span className="webAiStat ok">{probe.latency_ms} {t.msUnit}</span>
                             ) : (
-                              <span className="webAiStat err" title={probe.detail}>
-                                {probe.detail}
+                              <span className="webAiStat err" title={bt(probe.detail)}>
+                                {bt(probe.detail)}
                               </span>
                             )
                           ) : (
                             <span className={`webAiStat ${vpnActive && hasNetError ? "err" : routeReady ? "ok" : "muted"}`}>
                               {vpnActive && hasNetError
-                                ? "Утечка VPN"
+                                ? t.vpnLeak
                                 : vpnClean
                                 ? "VPN"
                                 : !state.config.web_ai_enabled
-                                ? "Выкл"
+                                ? t.off
                                 : routeReady
                                 ? svc.note
-                                : "Ожидание"}
+                                : t.waiting}
                             </span>
                           )}
                           <IconArrowRight size={11} className="webAiArrow" />
@@ -1711,11 +1749,8 @@ function App() {
               </div>
 
               <div className="agFooter">
-                <span
-                  className="webAiHint"
-                  title="Веб-ИИ маршрутизируются через Cloudflare WARP MASQUE + системный PAC — Безопасный DNS (DoH) в браузере отключать не нужно, а игры и обычные сайты идут напрямую."
-                >
-                  WARP MASQUE + PAC · Безопасный DNS (DoH) в браузере можно не отключать
+                <span className="webAiHint" title={t.webAiFooterTip}>
+                  {t.webAiFooterHint}
                 </span>
               </div>
             </div>
@@ -1724,12 +1759,12 @@ function App() {
           {page === "dns" && (
             <div className="view" key="dns">
               <div className="viewHeader">
-                <span className="viewTitle">Сеть / DNS</span>
+                <span className="viewTitle">{t.networkDns}</span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                   <div
                     className={`modeSwitch transportSwitch ${state.config.ag_transport === "smart_dns" ? "right" : ""}`}
                     role="tablist"
-                    aria-label="Транспорт Antigravity"
+                    aria-label={t.agTransportAria}
                   >
                     <span className="modeSwitchThumb" aria-hidden="true" />
                     <button
@@ -1738,7 +1773,7 @@ function App() {
                       aria-selected={state.config.ag_transport === "warp"}
                       className={`modeSwitchBtn ${state.config.ag_transport === "warp" ? "active" : ""}`}
                       onClick={() => patchConfig({ ag_transport: "warp" })}
-                      title="WARP MASQUE без NRPT (авто-резерв на Smart DNS)"
+                      title={t.warpTip}
                     >
                       <span>WARP</span>
                     </button>
@@ -1748,7 +1783,7 @@ function App() {
                       aria-selected={state.config.ag_transport === "smart_dns"}
                       className={`modeSwitchBtn ${state.config.ag_transport === "smart_dns" ? "active" : ""}`}
                       onClick={() => patchConfig({ ag_transport: "smart_dns", smart_dns_enabled: true })}
-                      title="Классический Smart DNS (DoH + NRPT)"
+                      title={t.smartDnsTip}
                     >
                       <span>Smart DNS</span>
                     </button>
@@ -1763,23 +1798,21 @@ function App() {
               <div className="dnsControls">
                 <div className="dnsBest">
                   <span className="dnsBestLabel">
-                    {state.config.ag_transport === "warp"
-                      ? "WARP MASQUE · авто-резерв: Smart DNS"
-                      : "Приоритетный сервер Smart DNS"}
+                    {state.config.ag_transport === "warp" ? t.warpBestLabel : t.smartDnsBestLabel}
                   </span>
                   <span
                     className="dnsBestHost"
                     title={
                       state.config.ag_transport === "warp"
-                        ? state.network_mode
+                        ? bt(state.network_mode)
                         : state.config.best_doh_url ?? undefined
                     }
                   >
                     {state.config.ag_transport === "warp"
-                      ? state.network_mode
+                      ? bt(state.network_mode)
                       : state.config.best_doh_url
                       ? extractHost(state.config.best_doh_url)
-                      : "Автовыбор при запуске"}
+                      : t.autoPickOnLaunch}
                   </span>
                 </div>
                 <div className="dnsBtnGroup">
@@ -1788,10 +1821,10 @@ function App() {
                     className="btnSecondary"
                     onClick={repairDns}
                     disabled={repairingDns || probingDns || busyNow}
-                    title="Запустить Dnscache, очистить NRPT/кэш/прокси, сбросить сокеты и переподобрать с bootstrap IP"
+                    title={t.repairBtnTip}
                   >
                     <IconWrench size={12} className={repairingDns ? "spin" : ""} />
-                    <span>{repairingDns ? "Починка..." : "Починить"}</span>
+                    <span>{repairingDns ? t.repairing : t.repairShort}</span>
                   </button>
                   <button
                     type="button"
@@ -1800,14 +1833,14 @@ function App() {
                     disabled={probingDns || repairingDns || busyNow}
                   >
                     <IconRadar size={13} className={probingDns ? "spin" : ""} />
-                    <span>{probingDns ? "Тест..." : "Проверить"}</span>
+                    <span>{probingDns ? t.testing : t.checkNow}</span>
                   </button>
                 </div>
               </div>
 
               {state.last_dns_error && (
-                <div className="dnsDiagBanner" title={state.last_dns_error}>
-                  {state.last_dns_error}
+                <div className="dnsDiagBanner" title={bt(state.last_dns_error)}>
+                  {bt(state.last_dns_error)}
                 </div>
               )}
 
@@ -1816,7 +1849,7 @@ function App() {
                   <div className="addRow">
                     <input
                       className="input"
-                      placeholder="Свой прокси (опц.): socks5://host:port или http://host:port"
+                      placeholder={t.customProxyPlaceholder}
                       value={proxyDraft}
                       onFocus={() => {
                         proxyFocusedRef.current = true;
@@ -1837,7 +1870,7 @@ function App() {
                       className="btnSecondary"
                       onClick={saveCustomProxy}
                       style={{ height: 30, padding: "0 10px", fontSize: 11 }}
-                      title="Применить свой SOCKS5 / HTTP прокси вместо публичных SNI-нод"
+                      title={t.applyCustomProxyTip}
                     >
                       <IconCheck size={12} />
                     </button>
@@ -1846,13 +1879,13 @@ function App() {
                         type="button"
                         className="iconBtn danger"
                         onClick={clearCustomProxy}
-                        title="Отключить свой прокси (вернуться на WARP MASQUE)"
+                        title={t.clearCustomProxyTip}
                       >
                         <IconX size={12} />
                       </button>
                     )}
                   </div>
-                  {proxyError && <div className="errLine">{proxyError}</div>}
+                  {proxyError && <div className="errLine">{bt(proxyError)}</div>}
                 </>
               ) : (
                 <>
@@ -1869,11 +1902,11 @@ function App() {
                         if (e.key === "Enter") addDns();
                       }}
                     />
-                    <button type="button" className="btnSecondary" onClick={addDns} style={{ width: 32, padding: 0 }} title="Добавить">
+                    <button type="button" className="btnSecondary" onClick={addDns} style={{ width: 32, padding: 0 }} title={t.addBtnTip}>
                       <IconPlus size={14} />
                     </button>
                   </div>
-                  {dnsError && <div className="errLine">{dnsError}</div>}
+                  {dnsError && <div className="errLine">{bt(dnsError)}</div>}
                 </>
               )}
 
@@ -1881,7 +1914,7 @@ function App() {
                 {state.config.custom_doh_urls.length > 0 && (
                   <>
                     <div className="sectionLabel" style={{ marginTop: 4 }}>
-                      Пользовательские
+                      {t.customServers}
                     </div>
                     {state.config.custom_doh_urls.map((u) => {
                       const isBest = state.config.best_doh_url === u;
@@ -1894,10 +1927,10 @@ function App() {
                             </span>
                           </span>
                           <span className="dnsRowRight">
-                            <button type="button" className="iconBtn" onClick={() => selectDns(u)} title="Выбрать">
+                            <button type="button" className="iconBtn" onClick={() => selectDns(u)} title={t.selectBtnTip}>
                               <IconStar size={12} filled={isBest} />
                             </button>
-                            <button type="button" className="iconBtn danger" onClick={() => removeDns(u)} title="Удалить">
+                            <button type="button" className="iconBtn danger" onClick={() => removeDns(u)} title={t.deleteBtnTip}>
                               <IconTrash size={12} />
                             </button>
                           </span>
@@ -1910,7 +1943,7 @@ function App() {
                 {state.dns_results.length > 0 ? (
                   <>
                     <div className="sectionLabel" style={{ marginTop: state.config.custom_doh_urls.length ? 10 : 4 }}>
-                      Результаты ({state.dns_results.filter((i) => i.ok).length}/{state.dns_results.length})
+                      {t.resultsCount(state.dns_results.filter((i) => i.ok).length, state.dns_results.length)}
                     </div>
                     {state.dns_results.map((item) => {
                       const isDirectSni = item.url.startsWith("sni://");
@@ -1923,7 +1956,7 @@ function App() {
                           key={item.url}
                           className={`dnsRow ${canSelect ? "clickable" : ""} ${isBest ? "active" : ""}`}
                           onClick={() => canSelect && selectDns(item.url)}
-                          title={`${item.host} — ${item.reason}`}
+                          title={`${item.host} — ${bt(item.reason)}`}
                         >
                           <span className="dnsRowLeft">
                             <span className={`dot ${item.ok ? "ok" : "err"}`} />
@@ -1934,11 +1967,11 @@ function App() {
                             {item.ok && item.latency_ms !== null ? (
                               <span style={{ color: "var(--ok)" }}>
                                 {item.proxy_country ? `${item.proxy_country} · ` : ""}
-                                {item.latency_ms} мс
+                                {item.latency_ms} {t.msUnit}
                               </span>
                             ) : (
-                              <span className="dnsReason" title={item.reason}>
-                                {item.reason}
+                              <span className="dnsReason" title={bt(item.reason)}>
+                                {bt(item.reason)}
                               </span>
                             )}
                           </span>
@@ -1948,7 +1981,7 @@ function App() {
                   </>
                 ) : (
                   state.config.custom_doh_urls.length === 0 && (
-                    <div className="emptyText">Нажмите «Проверить» или «Починить» (в базе 12 проверенных Smart DNS серверов).</div>
+                    <div className="emptyText">{t.dnsEmptyHint}</div>
                   )
                 )}
               </div>
@@ -1958,14 +1991,12 @@ function App() {
           {page === "patches" && (
             <div className="view" key="patches">
               <div className="viewHeader">
-                <span className="viewTitle">Патчи и прокси</span>
-                <span className={`viewMeta ${patchTone === "muted" ? "" : patchTone}`}>{state.patch_status}</span>
+                <span className="viewTitle">{t.patchesAndProxy}</span>
+                <span className={`viewMeta ${patchTone === "muted" ? "" : patchTone}`}>{bt(state.patch_status)}</span>
               </div>
 
               <div className="patchActionBlock">
-                <p className="patchDesc">
-                  Патчит language_server*.exe и agy.exe (ineligible → inexigible + бинарный патч), сохраняет .orig бэкап и чистит прокси 127.0.0.1:53129.
-                </p>
+                <p className="patchDesc">{t.patchDesc}</p>
                 <div className="launchActions">
                   <button
                     type="button"
@@ -1973,17 +2004,17 @@ function App() {
                     style={{ width: "auto", padding: "0 13px" }}
                     onClick={applyPatches}
                     disabled={patchingNow || busyNow || !hasLaunchTarget}
-                    title={!hasLaunchTarget ? "Сначала выберите Antigravity 2.0, IDE или CLI во вкладке «Antigravity»" : undefined}
+                    title={!hasLaunchTarget ? t.chooseAgBtnTip : undefined}
                   >
                     {patchingNow ? (
                       <>
                         <IconSpinner size={13} className="spin" />
-                        <span>Применение...</span>
+                        <span>{t.applying}</span>
                       </>
                     ) : (
                       <>
                         <IconZap size={13} />
-                        <span>Применить и очистить 53129</span>
+                        <span>{t.applyAndClean}</span>
                       </>
                     )}
                   </button>
@@ -1994,41 +2025,37 @@ function App() {
                       className="btnJump"
                       onClick={() => setPage("antigravity")}
                     >
-                      <span>Выбрать</span>
+                      <span>{t.selectBtn}</span>
                       <IconArrowRight size={12} />
                     </button>
                   )}
                 </div>
-                {!hasLaunchTarget && (
-                  <div className="lockNotice">
-                    Выберите Antigravity 2.0, IDE или CLI во вкладке «Antigravity».
-                  </div>
-                )}
+                {!hasLaunchTarget && <div className="lockNotice">{t.lockNoticeAg}</div>}
               </div>
 
               <div className="scrollArea">
-                <div className="sectionLabel" style={{ marginTop: 8 }}>Компоненты</div>
+                <div className="sectionLabel" style={{ marginTop: 8 }}>{t.components}</div>
                 <div className="kvTable">
                   <div className="kvRow">
-                    <span className="kvKey">Бинарники</span>
+                    <span className="kvKey">{t.binaries}</span>
                     <span className="kvVal">language_server*.exe, agy.exe</span>
                   </div>
                   <div className="kvRow">
-                    <span className="kvKey">Сигнатура</span>
+                    <span className="kvKey">{t.signature}</span>
                     <span className="kvVal">ineligible → inexigible + bin</span>
                   </div>
                   <div className="kvRow">
-                    <span className="kvKey">Бэкап</span>
-                    <span className="kvVal">*.orig (автоматически)</span>
+                    <span className="kvKey">{t.backup}</span>
+                    <span className="kvVal">{t.backupAuto}</span>
                   </div>
                   <div className="kvRow">
-                    <span className="kvKey">Очистка прокси</span>
+                    <span className="kvKey">{t.proxyCleanup}</span>
                     <span className="kvVal">Env, WinProxy, settings.json</span>
                   </div>
                   <div className="kvRow">
-                    <span className="kvKey">Авто-перепатч</span>
+                    <span className="kvKey">{t.autoRepatch}</span>
                     <span className={`kvVal ${state.config.auto_heal ? "ok" : "muted"}`}>
-                      {state.config.auto_heal ? "Активен" : "Выключен"}
+                      {state.config.auto_heal ? t.active : t.disabled}
                     </span>
                   </div>
                 </div>
@@ -2039,16 +2066,16 @@ function App() {
           {page === "settings" && (
             <div className="view" key="settings">
               <div className="viewHeader">
-                <span className="viewTitle">Настройки</span>
+                <span className="viewTitle">{t.navSettings}</span>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {savedFlash && <span className="viewMeta ok">Сохранено</span>}
+                  {savedFlash && <span className="viewMeta ok">{t.saved}</span>}
                   <button
                     type="button"
                     className="btnSecondary"
                     style={{ height: 24, padding: "0 8px", fontSize: 11 }}
                     onClick={checkUpdatesManual}
                     disabled={checkingUpdate}
-                    title="Проверить новую версию на GitHub Releases"
+                    title={t.checkUpdatesTip}
                   >
                     {checkingUpdate ? (
                       <IconSpinner size={11} className="spin" />
@@ -2057,9 +2084,9 @@ function App() {
                     )}
                     <span>
                       {checkingUpdate
-                        ? "Проверка..."
+                        ? t.checking
                         : state.update_available
-                        ? `Доступна v${state.update_available.version}`
+                        ? t.availableVersion(state.update_available.version)
                         : `v${state.app_version}`}
                     </span>
                   </button>
@@ -2067,6 +2094,37 @@ function App() {
               </div>
 
               <div className="settingsList scrollArea">
+                <div className="settingRow" style={{ cursor: "default" }}>
+                  <div className="settingLeft">
+                    <span className="settingIcon">
+                      <IconGlobe size={14} />
+                    </span>
+                    <div className="settingCopy">
+                      <span className="settingTitle">{t.settingLangTitle}</span>
+                      <span className="settingSub">{t.settingLangSub}</span>
+                    </div>
+                  </div>
+                  <div className="mtuGroup" onClick={(e) => e.stopPropagation()}>
+                    {(
+                      [
+                        { id: "auto", label: t.langAuto(detectedLang), tip: t.settingLangSub },
+                        { id: "en", label: "EN", tip: "English" },
+                        { id: "ru", label: "RU", tip: "Русский" },
+                      ] as { id: LangSetting; label: string; tip: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`mtuBtn ${(state.config.language ?? "auto") === opt.id ? "active" : ""}`}
+                        onClick={() => patchConfig({ language: opt.id })}
+                        title={opt.tip}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div
                   className="settingRow"
                   onClick={() => patchConfig((c) => ({ auto_start_windows: !c.auto_start_windows }))}
@@ -2076,8 +2134,8 @@ function App() {
                       <IconPower size={14} />
                     </span>
                     <div className="settingCopy">
-                      <span className="settingTitle">Запуск вместе с Windows</span>
-                      <span className="settingSub">Планировщик заданий (без окна UAC)</span>
+                      <span className="settingTitle">{t.settingAutostartTitle}</span>
+                      <span className="settingSub">{t.settingAutostartSub}</span>
                     </div>
                   </div>
                   <Toggle
@@ -2095,8 +2153,8 @@ function App() {
                       <IconPlay size={12} />
                     </span>
                     <div className="settingCopy">
-                      <span className="settingTitle">Авто-патч и запуск при старте</span>
-                      <span className="settingSub">Запускает выбранные Antigravity при открытии</span>
+                      <span className="settingTitle">{t.settingAutoLaunchTitle}</span>
+                      <span className="settingSub">{t.settingAutoLaunchSub}</span>
                     </div>
                   </div>
                   <Toggle
@@ -2114,8 +2172,8 @@ function App() {
                       <IconTray size={14} />
                     </span>
                     <div className="settingCopy">
-                      <span className="settingTitle">Сворачивать в трей</span>
-                      <span className="settingSub">Только при закрытии окна крестиком</span>
+                      <span className="settingTitle">{t.settingTrayTitle}</span>
+                      <span className="settingSub">{t.settingTraySub}</span>
                     </div>
                   </div>
                   <Toggle
@@ -2133,8 +2191,8 @@ function App() {
                       <IconGauge size={14} />
                     </span>
                     <div className="settingCopy">
-                      <span className="settingTitle">Auto-MTU (VPN TUN)</span>
-                      <span className="settingSub">Фикс TLS handshake timeout</span>
+                      <span className="settingTitle">{t.settingMtuTitle}</span>
+                      <span className="settingSub">{t.settingMtuSub}</span>
                     </div>
                   </div>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -2166,8 +2224,8 @@ function App() {
                       <IconSparkles size={14} />
                     </span>
                     <div className="settingCopy">
-                      <span className="settingTitle">Авто-лечение (Watchdog)</span>
-                      <span className="settingSub">Контроль прокси 53129, TLS и обновлений</span>
+                      <span className="settingTitle">{t.settingAutoHealTitle}</span>
+                      <span className="settingSub">{t.settingAutoHealSub}</span>
                     </div>
                   </div>
                   <Toggle
@@ -2187,8 +2245,8 @@ function App() {
                       <IconSnowflake size={14} />
                     </span>
                     <div className="settingCopy">
-                      <span className="settingTitle">Заморозка при смене сети</span>
-                      <span className="settingSub">Пауза + сброс сокетов при VPN / сбое DNS</span>
+                      <span className="settingTitle">{t.settingFreezeTitle}</span>
+                      <span className="settingSub">{t.settingFreezeSub}</span>
                     </div>
                   </div>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -2200,9 +2258,9 @@ function App() {
                         e.stopPropagation();
                         testFreeze();
                       }}
-                      title="Проверить эффект заморозки"
+                      title={t.testFreezeTip}
                     >
-                      Тест
+                      {t.testBtn}
                     </button>
                     <Toggle
                       checked={state.config.freeze_on_network_change}
@@ -2222,8 +2280,8 @@ function App() {
                       <IconBell size={14} />
                     </span>
                     <div className="settingCopy">
-                      <span className="settingTitle">Уведомления Windows</span>
-                      <span className="settingSub">При ошибках, смене VPN и Auto-Heal</span>
+                      <span className="settingTitle">{t.settingNotifyTitle}</span>
+                      <span className="settingSub">{t.settingNotifySub}</span>
                     </div>
                   </div>
                   <Toggle
@@ -2238,15 +2296,15 @@ function App() {
           {page === "logs" && (
             <div className="view" key="logs">
               <div className="viewHeader">
-                <span className="viewTitle">Журнал ({state.logs.length})</span>
+                <span className="viewTitle">{t.logsTitle(state.logs.length)}</span>
                 <div className="logActions">
                   <button type="button" className="btnSecondary" style={{ height: 26, fontSize: 11 }} onClick={copyLogs}>
                     {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                    <span>{copied ? "Скопировано" : "Копировать"}</span>
+                    <span>{copied ? t.copied : t.copy}</span>
                   </button>
                   <button type="button" className="btnSecondary" style={{ height: 26, fontSize: 11 }} onClick={clearLogs}>
                     <IconTrash size={12} />
-                    <span>Очистить</span>
+                    <span>{t.clear}</span>
                   </button>
                 </div>
               </div>
@@ -2263,7 +2321,7 @@ function App() {
                     );
                   })
                 ) : (
-                  <div className="emptyText">Журнал пуст</div>
+                  <div className="emptyText">{t.logsEmpty}</div>
                 )}
               </div>
             </div>

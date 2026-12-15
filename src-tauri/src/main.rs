@@ -47,9 +47,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use syswin::{
-    check_system_health, clear_windows_notification, ensure_dnscache_running,
-    install_shutdown_hook, pick_executable_dialog, random_hex, send_windows_notification,
-    system32_exe, HealthReport, NotifyKind,
+    check_system_health, clear_windows_notification, detect_system_language,
+    ensure_dnscache_running, install_shutdown_hook, pick_executable_dialog, random_hex,
+    resolve_effective_language, send_windows_notification, system32_exe, HealthReport, NotifyKind,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
@@ -149,6 +149,8 @@ pub struct UpdateInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct UiState {
     pub app_version: String,
+    pub detected_language: String,
+    pub effective_language: String,
     pub update_available: Option<UpdateInfo>,
     pub updating_app: bool,
     pub running_task: bool,
@@ -216,6 +218,24 @@ struct SharedInner {
     tls_failed_ips: HashSet<Ipv4Addr>,
 }
 
+struct TrayMenuItems {
+    show: MenuItem<tauri::Wry>,
+    launch: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+}
+
+fn apply_tray_language(items: &TrayMenuItems, is_en: bool) {
+    if is_en {
+        let _ = items.show.set_text("Open LunaPatcher");
+        let _ = items.launch.set_text("Launch Antigravity");
+        let _ = items.quit.set_text("Exit (clean NRPT/PAC)");
+    } else {
+        let _ = items.show.set_text("Открыть LunaPatcher");
+        let _ = items.launch.set_text("Запустить Antigravity");
+        let _ = items.quit.set_text("Выход (очистить NRPT)");
+    }
+}
+
 struct AppContext {
     inner: Mutex<SharedInner>,
     config_lock: Mutex<()>,
@@ -224,6 +244,9 @@ struct AppContext {
     freeze_lock: Mutex<()>,
     patch_lock: Mutex<()>,
     doh_fail_tx: UnboundedSender<String>,
+    detected_lang: &'static str,
+    is_en: AtomicBool,
+    tray_items: OnceLock<TrayMenuItems>,
     minimize_to_tray: AtomicBool,
     notifications_enabled: AtomicBool,
     exiting: AtomicBool,
@@ -250,7 +273,36 @@ enum SwitchReason {
 }
 
 impl SwitchReason {
-    fn copy(&self) -> (String, String, String) {
+    fn copy(&self, is_en: bool) -> (String, String, String) {
+        if is_en {
+            return match self {
+                SwitchReason::VpnConnected(name) => (
+                    "VPN detected".into(),
+                    format!("{} · switching to VPN mode", name),
+                    format!("VPN connected ({})", name),
+                ),
+                SwitchReason::VpnDisconnected => (
+                    "VPN disconnected".into(),
+                    "Switching to Smart DNS / WARP".into(),
+                    "VPN disconnected".into(),
+                ),
+                SwitchReason::DnsFailed(host) => (
+                    "DNS not responding".into(),
+                    format!("{} failed · picking backup DoH", host),
+                    format!("DNS failure ({})", host),
+                ),
+                SwitchReason::GeoBlocked(_) => (
+                    "Switching route".into(),
+                    "Region error · picking a working DNS".into(),
+                    "Region error (HTTP 400)".into(),
+                ),
+                SwitchReason::TlsTimeout(_) => (
+                    "TLS connection failed".into(),
+                    "Switching route & resetting stale sockets".into(),
+                    "TLS handshake timeout".into(),
+                ),
+            };
+        }
         match self {
             SwitchReason::VpnConnected(name) => (
                 "Обнаружен VPN".into(),
@@ -288,7 +340,15 @@ impl SwitchReason {
         }
     }
 
-    fn retry_prompt(&self) -> Option<&'static str> {
+    fn retry_prompt(&self, is_en: bool) -> Option<&'static str> {
+        if is_en {
+            return match self {
+                SwitchReason::GeoBlocked(_) => Some("HTTP 400 fixed — click Retry in Antigravity"),
+                SwitchReason::TlsTimeout(_) => Some("TLS issue fixed — click Retry in Antigravity"),
+                SwitchReason::DnsFailed(_) => Some("DNS switched — click Retry in Antigravity"),
+                _ => None,
+            };
+        }
         match self {
             SwitchReason::GeoBlocked(_) => Some("Ошибка 400 исправлена — нажмите «Retry» в Antigravity"),
             SwitchReason::TlsTimeout(_) => Some("Сбой TLS исправлен — нажмите «Retry» в Antigravity"),
@@ -1713,8 +1773,9 @@ async fn switch_network_with_freeze(
         _ => {}
     }
 
+    let is_en = shared.is_en.load(Ordering::Relaxed);
     let exclude_owned = reason.exclude_host().map(|s| s.to_string());
-    let (title, subtitle, log_reason) = reason.copy();
+    let (title, subtitle, log_reason) = reason.copy(is_en);
 
     if !freeze_enabled {
         let (new_mode, is_warn) =
@@ -1722,7 +1783,7 @@ async fn switch_network_with_freeze(
         let reset_n = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp)
             .await
             .unwrap_or(0);
-        let retry_msg = if !is_warn { reason.retry_prompt() } else { None };
+        let retry_msg = if !is_warn { reason.retry_prompt(is_en) } else { None };
         if reset_n > 0 || retry_msg.is_some() {
             let mut g = shared.inner.lock().await;
             if let Some(msg) = retry_msg {
@@ -1849,7 +1910,7 @@ async fn switch_network_with_freeze(
     }
 
     let retry_msg = if !is_warn && !timed_out {
-        reason.retry_prompt()
+        reason.retry_prompt(is_en)
     } else {
         None
     };
@@ -1879,38 +1940,63 @@ async fn switch_network_with_freeze(
         match reason {
             SwitchReason::VpnConnected(_) => {
                 if !is_warn {
-                    notify_win(shared, "VPN подключён", &format!("Маршрут переключён на {}", new_mode), NotifyKind::Info);
+                    notify_win(
+                        shared,
+                        if is_en { "VPN connected" } else { "VPN подключён" },
+                        &if is_en {
+                            format!("Switched route to {}", new_mode)
+                        } else {
+                            format!("Маршрут переключён на {}", new_mode)
+                        },
+                        NotifyKind::Info,
+                    );
                 }
             }
             SwitchReason::VpnDisconnected => {
                 notify_win(
                     shared,
-                    "VPN отключён",
-                    &format!("Активный маршрут: {}", new_mode),
+                    if is_en { "VPN disconnected" } else { "VPN отключён" },
+                    &if is_en {
+                        format!("Active route: {}", new_mode)
+                    } else {
+                        format!("Активный маршрут: {}", new_mode)
+                    },
                     if is_warn { NotifyKind::Warn } else { NotifyKind::Info },
                 );
             }
             SwitchReason::DnsFailed(bad) => {
                 notify_win(
                     shared,
-                    "Smart DNS переключён",
-                    &format!("{} не отвечал → {}", bad, new_mode),
+                    if is_en { "Smart DNS switched" } else { "Smart DNS переключён" },
+                    &if is_en {
+                        format!("{} failed → {}", bad, new_mode)
+                    } else {
+                        format!("{} не отвечал → {}", bad, new_mode)
+                    },
                     if is_warn { NotifyKind::Error } else { NotifyKind::Warn },
                 );
             }
             SwitchReason::GeoBlocked(_) => {
                 notify_win(
                     shared,
-                    "Маршрут обновлён",
-                    &format!("После ошибки региона выбран: {}", new_mode),
+                    if is_en { "Route updated" } else { "Маршрут обновлён" },
+                    &if is_en {
+                        format!("Selected after region error: {}", new_mode)
+                    } else {
+                        format!("После ошибки региона выбран: {}", new_mode)
+                    },
                     NotifyKind::Warn,
                 );
             }
             SwitchReason::TlsTimeout(_) => {
                 notify_win(
                     shared,
-                    "Смена DNS после TLS timeout",
-                    &format!("Активный маршрут: {}", new_mode),
+                    if is_en { "DNS switched after TLS timeout" } else { "Смена DNS после TLS timeout" },
+                    &if is_en {
+                        format!("Active route: {}", new_mode)
+                    } else {
+                        format!("Активный маршрут: {}", new_mode)
+                    },
                     if is_warn { NotifyKind::Error } else { NotifyKind::Warn },
                 );
             }
@@ -3859,19 +3945,26 @@ async fn pick_ag_path(shared: State<'_, AppState>, target: String) -> Result<Opt
                 .or_else(|| g.state.detected_ide_path.clone()),
         }
     };
-    let title = match target.as_str() {
-        "ag2" => "Выберите Antigravity 2.0 (Antigravity.exe)",
-        "cli" => "Выберите Antigravity CLI (agy.exe)",
-        "codex_desktop" => "Выберите Codex Desktop (Codex.exe)",
-        "codex_cli" => "Выберите Codex CLI (codex.exe / codex.cmd)",
-        "codex_ide" => "Выберите IDE для Codex (Code.exe / Cursor.exe)",
-        _ => "Выберите Antigravity IDE (Antigravity IDE.exe)",
+    let is_en = shared.is_en.load(Ordering::Relaxed);
+    let title = match (is_en, target.as_str()) {
+        (true, "ag2") => "Select Antigravity 2.0 (Antigravity.exe)",
+        (true, "cli") => "Select Antigravity CLI (agy.exe)",
+        (true, "codex_desktop") => "Select Codex Desktop (Codex.exe)",
+        (true, "codex_cli") => "Select Codex CLI (codex.exe / codex.cmd)",
+        (true, "codex_ide") => "Select Codex IDE (Code.exe / Cursor.exe)",
+        (true, _) => "Select Antigravity IDE (Antigravity IDE.exe)",
+        (false, "ag2") => "Выберите Antigravity 2.0 (Antigravity.exe)",
+        (false, "cli") => "Выберите Antigravity CLI (agy.exe)",
+        (false, "codex_desktop") => "Выберите Codex Desktop (Codex.exe)",
+        (false, "codex_cli") => "Выберите Codex CLI (codex.exe / codex.cmd)",
+        (false, "codex_ide") => "Выберите IDE для Codex (Code.exe / Cursor.exe)",
+        (false, _) => "Выберите Antigravity IDE (Antigravity IDE.exe)",
     };
     let picked = tokio::task::spawn_blocking(move || {
-        pick_executable_dialog(hwnd, title, initial.as_deref())
+        pick_executable_dialog(hwnd, title, initial.as_deref(), is_en)
     })
     .await
-    .map_err(|e| format!("Ошибка диалога: {}", e))?;
+    .map_err(|e| format!("Dialog error: {}", e))?;
     Ok(picked)
 }
 
@@ -3916,12 +4009,13 @@ async fn test_freeze_overlay(app: AppHandle, shared: State<'_, AppState>) -> Res
 
         let Some(target) = target else { return };
 
+        let is_en = s.is_en.load(Ordering::Relaxed);
         show_frost_overlay(
             &app_c,
             &s,
             &target,
-            "Обнаружен VPN".into(),
-            "Перехожу в другой режим".into(),
+            if is_en { "VPN detected" } else { "Обнаружен VPN" }.into(),
+            if is_en { "Switching network mode" } else { "Перехожу в другой режим" }.into(),
             "freezing",
         );
 
@@ -3936,7 +4030,16 @@ async fn test_freeze_overlay(app: AppHandle, shared: State<'_, AppState>) -> Res
             .await;
         }
         fade_and_hide_overlay_async(app_c, s.clone());
-        notify_win(&s, "LunaPatcher", "Тест заморозки и уведомлений выполнен", NotifyKind::Info);
+        notify_win(
+            &s,
+            "LunaPatcher",
+            if is_en {
+                "Freeze overlay & notification test completed"
+            } else {
+                "Тест заморозки и уведомлений выполнен"
+            },
+            NotifyKind::Info,
+        );
     });
     Ok(())
 }
@@ -4085,6 +4188,9 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     if !matches!(new_cfg.ag_transport.as_str(), "warp" | "smart_dns") {
         new_cfg.ag_transport = "warp".into();
     }
+    if !matches!(new_cfg.language.as_str(), "auto" | "en" | "ru") {
+        new_cfg.language = "auto".into();
+    }
     new_cfg.custom_proxy_url = match new_cfg.custom_proxy_url {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -4162,6 +4268,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         let mut merged = g.state.config.clone();
         merged.smart_dns_enabled = new_cfg.smart_dns_enabled;
         merged.ag_transport = new_cfg.ag_transport.clone();
+        merged.language = new_cfg.language.clone();
         merged.custom_proxy_url = new_cfg.custom_proxy_url.clone();
         merged.web_ai_enabled = new_cfg.web_ai_enabled;
         merged.auto_start_windows = new_cfg.auto_start_windows;
@@ -4194,6 +4301,13 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         return Err(e);
     }
 
+    let eff_lang = resolve_effective_language(&cfg_to_save.language, shared.detected_lang);
+    let is_en_now = eff_lang == "en";
+    shared.is_en.store(is_en_now, Ordering::Relaxed);
+    if let Some(items) = shared.tray_items.get() {
+        apply_tray_language(items, is_en_now);
+    }
+
     shared
         .minimize_to_tray
         .store(cfg_to_save.minimize_to_tray, Ordering::Relaxed);
@@ -4222,6 +4336,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         final_cfg.best_doh_bootstrap_ip = g.state.config.best_doh_bootstrap_ip.clone();
         final_cfg.cached_sni_proxy_ips = g.state.config.cached_sni_proxy_ips.clone();
         final_cfg.custom_doh_urls = g.state.config.custom_doh_urls.clone();
+        g.state.effective_language = eff_lang.to_string();
         g.state.config = final_cfg;
         if paths_changed {
             g.state.patch_status = "Не проверено".into();
@@ -4491,6 +4606,9 @@ fn main() {
     resume_all_antigravity_processes();
 
     let cfg = AppConfig::load();
+    let detected_lang = detect_system_language();
+    let init_eff_lang = resolve_effective_language(&cfg.language, detected_lang);
+    let init_is_en = init_eff_lang == "en";
     let disk_meta_cache = load_meta_cache();
     let auto_on_boot = cfg.auto_patch_and_launch;
     let init_minimize = cfg.minimize_to_tray;
@@ -4502,6 +4620,8 @@ fn main() {
 
     let init_state = UiState {
         app_version: APP_VERSION.to_string(),
+        detected_language: detected_lang.to_string(),
+        effective_language: init_eff_lang.to_string(),
         update_available: None,
         updating_app: false,
         running_task: false,
@@ -4536,7 +4656,11 @@ fn main() {
         codex_ide_path_valid: false,
         health: HealthReport::default(),
         dns_results: Vec::new(),
-        logs: vec!["LunaPatcher готов к работе".into()],
+        logs: vec![if init_is_en {
+            "LunaPatcher is ready".into()
+        } else {
+            "LunaPatcher готов к работе".into()
+        }],
         config: cfg,
     };
 
@@ -4575,6 +4699,9 @@ fn main() {
         freeze_lock: Mutex::new(()),
         patch_lock: Mutex::new(()),
         doh_fail_tx,
+        detected_lang,
+        is_en: AtomicBool::new(init_is_en),
+        tray_items: OnceLock::new(),
         minimize_to_tray: AtomicBool::new(init_minimize),
         notifications_enabled: AtomicBool::new(init_notify),
         exiting: AtomicBool::new(false),
@@ -4596,11 +4723,35 @@ fn main() {
     tauri::Builder::default()
         .manage(shared)
         .setup(move |app| {
-            let show_i = MenuItem::with_id(app, "show", "Открыть LunaPatcher", true, None::<&str>)?;
-            let launch_i = MenuItem::with_id(app, "launch", "Запустить Antigravity", true, None::<&str>)?;
+            let tray_en = shared_for_setup.is_en.load(Ordering::Relaxed);
+            let show_i = MenuItem::with_id(
+                app,
+                "show",
+                if tray_en { "Open LunaPatcher" } else { "Открыть LunaPatcher" },
+                true,
+                None::<&str>,
+            )?;
+            let launch_i = MenuItem::with_id(
+                app,
+                "launch",
+                if tray_en { "Launch Antigravity" } else { "Запустить Antigravity" },
+                true,
+                None::<&str>,
+            )?;
             let tg_i = MenuItem::with_id(app, "telegram", "Telegram (@LunaPatcherAG)", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Выход (очистить NRPT)", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(
+                app,
+                "quit",
+                if tray_en { "Exit (clean NRPT/PAC)" } else { "Выход (очистить NRPT)" },
+                true,
+                None::<&str>,
+            )?;
             let menu = Menu::with_items(app, &[&show_i, &launch_i, &tg_i, &quit_i])?;
+            let _ = shared_for_setup.tray_items.set(TrayMenuItems {
+                show: show_i,
+                launch: launch_i,
+                quit: quit_i,
+            });
 
             let s_tray = shared_for_setup.clone();
             let mut tray_builder = TrayIconBuilder::new()
