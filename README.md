@@ -1,6 +1,6 @@
 # LunaPatcher — Обход для Google Antigravity, OpenAI Codex и Веб-ИИ без VPN (Windows)
 
-**Работает без VPN, без подписок и без своих серверов** — всё уже встроено. Открытое десктопное приложение (Rust + Tauri v2 + React) для стабильной работы **Google Antigravity** (`2.0`, `IDE`, `CLI`), **OpenAI Codex** (`Desktop MSIX`, `CLI`, `VS Code / Cursor / Windsurf`) и популярных **Веб-ИИ** (**ChatGPT**, **Claude**, **Gemini / AI Studio**, **NotebookLM**, **Grok**, **Copilot**) в России и СНГ.
+Патчер позволяет стабильно работать **Google Antigravity** (`2.0`, `IDE`, `CLI`), **OpenAI Codex** (`Desktop MSIX`, `CLI`, `VS Code / Cursor / Windsurf`) и популярным **Веб-ИИ** (**ChatGPT**, **Claude**, **Gemini / AI Studio**, **NotebookLM**, **Grok**, **Copilot**) в России и СНГ **без VPN, без своих серверов и лишних настроек** — всё уже встроено.
 
 Убирает ошибки `Sorry, this account is ineligible to use Antigravity`, `User location is not supported (HTTP 400)`, `403 Forbidden` в Codex и залипший прокси `127.0.0.1:53129`, работает из коробки через встроенный **Cloudflare WARP MASQUE** и **Smart DNS** (а при желании поддерживает и свой прокси или **Auto-VPN**), обновляется с GitHub в один клик с проверкой `SHA-256` и сидит в системном трее.
 
