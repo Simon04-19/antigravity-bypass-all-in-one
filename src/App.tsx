@@ -20,6 +20,7 @@ import {
   IconPlus,
   IconPower,
   IconRadar,
+  IconRefresh,
   IconShield,
   IconSliders,
   IconSnowflake,
@@ -327,7 +328,7 @@ function App() {
   };
   const initialBrowserLang = detectBrowserLang();
   const [state, setState] = useState<UiState>({
-    app_version: "6.3.1",
+    app_version: "6.3.2",
     detected_language: initialBrowserLang,
     effective_language: initialBrowserLang,
     update_available: null,
@@ -398,10 +399,12 @@ function App() {
   const [updatingNow, setUpdatingNow] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [repairingDns, setRepairingDns] = useState(false);
+  const [rotatingNode, setRotatingNode] = useState(false);
   const [patchingNow, setPatchingNow] = useState(false);
   const [launchPending, setLaunchPending] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [reportCopied, setReportCopied] = useState(false);
 
   const configRef = useRef<AppConfig>(emptyConfig);
   const configQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -420,6 +423,7 @@ function App() {
   const errorTimerRef = useRef<number | null>(null);
   const savedTimerRef = useRef<number | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
+  const reportTimerRef = useRef<number | null>(null);
 
   const syncState = (next: UiState, forceConfig = false) => {
     const keepOptimisticConfig = !forceConfig && pendingSavesRef.current > 0;
@@ -643,7 +647,7 @@ function App() {
   };
 
   const benchmarkDns = async () => {
-    if (probingDns || repairingDns || state.running_task || !isTauriEnv()) return;
+    if (probingDns || repairingDns || rotatingNode || state.running_task || !isTauriEnv()) return;
     setProbingDns(true);
     try {
       const next = await invoke<UiState>("benchmark_dns_now");
@@ -656,7 +660,7 @@ function App() {
   };
 
   const repairDns = async () => {
-    if (repairingDns || probingDns || state.running_task || !isTauriEnv()) return;
+    if (repairingDns || probingDns || rotatingNode || state.running_task || !isTauriEnv()) return;
     setRepairingDns(true);
     try {
       const next = await invoke<UiState>("repair_dns_now");
@@ -665,6 +669,19 @@ function App() {
       showError(e);
     } finally {
       setRepairingDns(false);
+    }
+  };
+
+  const rotateNode = async () => {
+    if (rotatingNode || repairingDns || probingDns || state.running_task || !isTauriEnv()) return;
+    setRotatingNode(true);
+    try {
+      const next = await invoke<UiState>("rotate_node_now");
+      syncState(next);
+    } catch (e) {
+      showError(e);
+    } finally {
+      setRotatingNode(false);
     }
   };
 
@@ -812,6 +829,36 @@ function App() {
       setCopied(true);
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1300);
+    } catch {
+      // ignore
+    }
+  };
+
+  const copyReport = async () => {
+    try {
+      const redactCreds = (s: string) => s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi, "$1***@");
+      const proxyLine = state.config.custom_proxy_url
+        ? redactCreds(state.config.custom_proxy_url)
+        : "none";
+      const okDnsCount = state.dns_results.filter((d) => d.ok).length;
+      const lines = [
+        `LunaPatcher v${state.app_version} Diagnostics`,
+        `Language: ${state.config.language} (effective=${state.effective_language}, os=${state.detected_language})`,
+        `Transport: ${state.config.ag_transport} | SmartDNS=${state.config.smart_dns_enabled} | WebAI=${state.config.web_ai_enabled}`,
+        `Network: ${state.network_mode}`,
+        `WebProxy: ${state.web_proxy_mode ?? "off"} | ActiveDNS: ${state.active_dns ?? "none"} | CustomProxy: ${proxyLine}`,
+        `DNS pool: ${okDnsCount}/${state.dns_results.length} ok | LastDnsError: ${state.last_dns_error ?? "none"}`,
+        `Antigravity: running=${state.ag_running}, LS=${state.ls_running}, patches=${state.patch_status}, lastResp=${state.last_response_ms ?? "-"}ms`,
+        `Codex: running=${state.codex_running}, lastResp=${state.codex_last_response_ms ?? "-"}ms`,
+        `Health: ${state.health.summary} (dnscache=${state.health.dnscache_ok}, port53=${state.health.port53_ok}, gpo_nrpt=${state.health.gpo_nrpt_warning})`,
+        ...(state.health.issues.length > 0 ? [`Issues: ${state.health.issues.join(" | ")}`] : []),
+        `--- Last ${Math.min(35, state.logs.length)} logs ---`,
+        ...state.logs.slice(-35).map(redactCreds),
+      ];
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setReportCopied(true);
+      if (reportTimerRef.current) window.clearTimeout(reportTimerRef.current);
+      reportTimerRef.current = window.setTimeout(() => setReportCopied(false), 1600);
     } catch {
       // ignore
     }
@@ -1819,8 +1866,20 @@ function App() {
                   <button
                     type="button"
                     className="btnSecondary"
+                    style={{ height: 28, padding: "0 9px", fontSize: 11 }}
+                    onClick={rotateNode}
+                    disabled={rotatingNode || repairingDns || probingDns || busyNow}
+                    title={t.rotateNodeTip}
+                  >
+                    <IconRefresh size={12} className={rotatingNode ? "spin" : ""} />
+                    <span>{rotatingNode ? t.rotatingNode : t.rotateNodeShort}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btnSecondary"
+                    style={{ height: 28, padding: "0 9px", fontSize: 11 }}
                     onClick={repairDns}
-                    disabled={repairingDns || probingDns || busyNow}
+                    disabled={repairingDns || probingDns || rotatingNode || busyNow}
                     title={t.repairBtnTip}
                   >
                     <IconWrench size={12} className={repairingDns ? "spin" : ""} />
@@ -1829,10 +1888,11 @@ function App() {
                   <button
                     type="button"
                     className="btnSecondary"
+                    style={{ height: 28, padding: "0 9px", fontSize: 11 }}
                     onClick={benchmarkDns}
-                    disabled={probingDns || repairingDns || busyNow}
+                    disabled={probingDns || repairingDns || rotatingNode || busyNow}
                   >
-                    <IconRadar size={13} className={probingDns ? "spin" : ""} />
+                    <IconRadar size={12} className={probingDns ? "spin" : ""} />
                     <span>{probingDns ? t.testing : t.checkNow}</span>
                   </button>
                 </div>
@@ -2298,6 +2358,16 @@ function App() {
               <div className="viewHeader">
                 <span className="viewTitle">{t.logsTitle(state.logs.length)}</span>
                 <div className="logActions">
+                  <button
+                    type="button"
+                    className="btnSecondary"
+                    style={{ height: 26, fontSize: 11 }}
+                    onClick={copyReport}
+                    title={t.reportBtnTip}
+                  >
+                    {reportCopied ? <IconCheck size={12} /> : <IconRadar size={12} />}
+                    <span>{reportCopied ? t.reportCopied : t.reportBtn}</span>
+                  </button>
                   <button type="button" className="btnSecondary" style={{ height: 26, fontSize: 11 }} onClick={copyLogs}>
                     {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
                     <span>{copied ? t.copied : t.copy}</span>

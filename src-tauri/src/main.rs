@@ -221,6 +221,8 @@ struct SharedInner {
 struct TrayMenuItems {
     show: MenuItem<tauri::Wry>,
     launch: MenuItem<tauri::Wry>,
+    launch_codex: MenuItem<tauri::Wry>,
+    rotate_node: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
 }
 
@@ -228,10 +230,14 @@ fn apply_tray_language(items: &TrayMenuItems, is_en: bool) {
     if is_en {
         let _ = items.show.set_text("Open LunaPatcher");
         let _ = items.launch.set_text("Launch Antigravity");
+        let _ = items.launch_codex.set_text("Launch Codex");
+        let _ = items.rotate_node.set_text("Switch node");
         let _ = items.quit.set_text("Exit (clean NRPT/PAC)");
     } else {
         let _ = items.show.set_text("Открыть LunaPatcher");
         let _ = items.launch.set_text("Запустить Antigravity");
+        let _ = items.launch_codex.set_text("Запустить Codex");
+        let _ = items.rotate_node.set_text("Сменить узел");
         let _ = items.quit.set_text("Выход (очистить NRPT)");
     }
 }
@@ -3900,6 +3906,169 @@ async fn repair_dns_now(app: AppHandle, shared: State<'_, AppState>) -> Result<U
     Ok(shared.inner.lock().await.state.clone())
 }
 
+async fn rotate_node_impl(app: &AppHandle, shared: &AppState, from_tray: bool) -> Result<UiState, String> {
+    let is_en = shared.is_en.load(Ordering::Relaxed);
+    let (ag_transport, has_custom_proxy, vpn_active) = {
+        let g = shared.inner.lock().await;
+        if g.state.running_task {
+            return Err("Дождитесь завершения текущего запуска".into());
+        }
+        (
+            g.state.config.ag_transport.clone(),
+            g.state
+                .config
+                .custom_proxy_url
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+            !g.last_vpn_key.is_empty(),
+        )
+    };
+
+    if vpn_active {
+        let msg = if is_en {
+            "External VPN is active — node rotation is not needed"
+        } else {
+            "Активен сторонний VPN — смена узла не требуется"
+        };
+        if from_tray {
+            notify_win(shared, "LunaPatcher", msg, NotifyKind::Info);
+        }
+        return Err(msg.into());
+    }
+
+    if ag_transport == "warp" && has_custom_proxy {
+        let msg = if is_en {
+            "Personal proxy is active — clear it to rotate WARP nodes"
+        } else {
+            "Используется свой прокси — очистите поле для смены узла WARP"
+        };
+        if from_tray {
+            notify_win(shared, "LunaPatcher", msg, NotifyKind::Info);
+        }
+        return Err(msg.into());
+    }
+
+    if ag_transport == "warp" {
+        let rotated_summary = {
+            let mut g = shared.inner.lock().await;
+            let res = g.web_proxy.as_ref().map(|wp| {
+                let has_warp = wp.warp_port.is_some();
+                (has_warp, wp.rotate_pools())
+            });
+            if let Some((has_warp, (ag_head, ag_len, codex_head, _codex_len, true))) = res {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(first) = ag_head {
+                    let extras = ag_len.saturating_sub(1);
+                    let label = if has_warp {
+                        if extras > 0 {
+                            format!("WARP MASQUE ({} · +{})", first.ip, extras)
+                        } else {
+                            format!("WARP MASQUE ({})", first.ip)
+                        }
+                    } else {
+                        format!("WARP Split ({})", first.ip)
+                    };
+                    g.state.network_mode = label;
+                    parts.push(format!("Antigravity → {}", first.ip));
+                }
+                if let Some(cf) = codex_head {
+                    parts.push(format!("Codex → {}", cf.ip));
+                }
+                g.state.last_dns_error = None;
+                g.state.retry_prompt = None;
+                let summary = parts.join(" · ");
+                push_log(&mut g, format!("[Смена узла] {}", summary));
+                emit_state(app, &g.state);
+                Some(summary)
+            } else {
+                push_log(&mut g, "[Смена узла] В пуле мало узлов — подбираю свежие узлы WARP...");
+                emit_state(app, &g.state);
+                None
+            }
+        };
+
+        if let Some(summary) = rotated_summary {
+            let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+            if from_tray {
+                let title = if is_en { "Node switched" } else { "Узел переключён" };
+                notify_win(shared, title, &summary, NotifyKind::Info);
+            }
+            return Ok(shared.inner.lock().await.state.clone());
+        }
+
+        let _ = setup_network_route(app, shared, true, false, None, true).await;
+        let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+        let st = shared.inner.lock().await.state.clone();
+        if from_tray {
+            let title = if is_en { "Node refreshed" } else { "Узел обновлён" };
+            notify_win(shared, title, &st.network_mode, NotifyKind::Info);
+        }
+        return Ok(st);
+    }
+
+    // Smart DNS mode: rotate to next healthy DoH server from dns_results (or re-benchmark if < 2).
+    let next_doh: Option<(String, Option<String>)> = {
+        let g = shared.inner.lock().await;
+        let cur = g.state.config.best_doh_url.as_deref();
+        let healthy: Vec<(&str, Option<String>)> = g
+            .state
+            .dns_results
+            .iter()
+            .filter(|r| r.ok && !r.url.starts_with("sni://"))
+            .map(|r| (r.url.as_str(), r.bootstrap_ip.clone()))
+            .collect();
+        if healthy.len() >= 2 {
+            let cur_idx = cur
+                .and_then(|c| healthy.iter().position(|(u, _)| *u == c))
+                .unwrap_or(0);
+            let (next_url, next_bip) = &healthy[(cur_idx + 1) % healthy.len()];
+            Some(((*next_url).to_string(), next_bip.clone()))
+        } else {
+            None
+        }
+    };
+
+    if let Some((next_url, next_bip)) = next_doh {
+        let _cfg_guard = shared.config_lock.lock().await;
+        let (cfg_to_save, host_label) = {
+            let mut g = shared.inner.lock().await;
+            let host = extract_host(&next_url);
+            g.geo_blocked_hosts.remove(&host.to_lowercase());
+            g.tls_failed_hosts.remove(&host.to_lowercase());
+            g.tls_failed_ips.clear();
+            g.state.config.best_doh_url = Some(next_url);
+            g.state.config.best_doh_bootstrap_ip = next_bip;
+            push_log(&mut g, format!("[Смена узла] Smart DNS → {}", host));
+            emit_state(app, &g.state);
+            (g.state.config.clone(), host)
+        };
+        let _ = save_config_bg(cfg_to_save).await;
+        drop(_cfg_guard);
+        let _ = setup_network_route(app, shared, false, false, None, true).await;
+        let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+        if from_tray {
+            let title = if is_en { "DNS server switched" } else { "DNS переключён" };
+            notify_win(shared, title, &host_label, NotifyKind::Info);
+        }
+        return Ok(shared.inner.lock().await.state.clone());
+    }
+
+    let _ = setup_network_route(app, shared, true, true, None, true).await;
+    let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+    let st = shared.inner.lock().await.state.clone();
+    if from_tray {
+        let title = if is_en { "DNS refreshed" } else { "DNS обновлён" };
+        notify_win(shared, title, &st.network_mode, NotifyKind::Info);
+    }
+    Ok(st)
+}
+
+#[tauri::command]
+async fn rotate_node_now(app: AppHandle, shared: State<'_, AppState>) -> Result<UiState, String> {
+    rotate_node_impl(&app, shared.inner(), false).await
+}
+
 #[tauri::command]
 async fn pick_ag_path(shared: State<'_, AppState>, target: String) -> Result<Option<String>, String> {
     let hwnd = shared.main_hwnd.load(Ordering::Relaxed);
@@ -4738,6 +4907,20 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
+            let launch_codex_i = MenuItem::with_id(
+                app,
+                "launch_codex",
+                if tray_en { "Launch Codex" } else { "Запустить Codex" },
+                true,
+                None::<&str>,
+            )?;
+            let rotate_i = MenuItem::with_id(
+                app,
+                "rotate_node",
+                if tray_en { "Switch node" } else { "Сменить узел" },
+                true,
+                None::<&str>,
+            )?;
             let tg_i = MenuItem::with_id(app, "telegram", "Telegram (@LunaPatcherAG)", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(
                 app,
@@ -4746,10 +4929,12 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
-            let menu = Menu::with_items(app, &[&show_i, &launch_i, &tg_i, &quit_i])?;
+            let menu = Menu::with_items(app, &[&show_i, &launch_i, &launch_codex_i, &rotate_i, &tg_i, &quit_i])?;
             let _ = shared_for_setup.tray_items.set(TrayMenuItems {
                 show: show_i,
                 launch: launch_i,
+                launch_codex: launch_codex_i,
+                rotate_node: rotate_i,
                 quit: quit_i,
             });
 
@@ -4764,6 +4949,35 @@ fn main() {
                         let s = s_tray.clone();
                         tauri::async_runtime::spawn(async move {
                             run_full_launch(&a, &s, false).await;
+                        });
+                    }
+                    "launch_codex" => {
+                        let a = app.clone();
+                        let s = s_tray.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let can_launch = {
+                                let mut g = s.inner.lock().await;
+                                if g.state.running_task || !g.state.config.has_codex_launch_target() {
+                                    false
+                                } else {
+                                    g.state.running_task = true;
+                                    g.state.task_label = "Подготовка сети для Codex...".into();
+                                    emit_state(&a, &g.state);
+                                    true
+                                }
+                            };
+                            if can_launch {
+                                run_codex_launch(&a, &s).await;
+                            } else {
+                                restore_main_window(&a);
+                            }
+                        });
+                    }
+                    "rotate_node" => {
+                        let a = app.clone();
+                        let s = s_tray.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = rotate_node_impl(&a, &s, true).await;
                         });
                     }
                     "telegram" => {
@@ -4996,6 +5210,7 @@ fn main() {
             apply_patches_now,
             benchmark_dns_now,
             repair_dns_now,
+            rotate_node_now,
             pick_ag_path,
             test_freeze_overlay,
             add_custom_dns,

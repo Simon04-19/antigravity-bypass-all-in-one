@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::network::classify_web_ai_response;
 use crate::syswin::random_hex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
@@ -10,7 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,6 +30,16 @@ const MAX_CONCURRENT_CONNS: usize = 128;
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const WARP_ENDPOINTS: &[&str] = &["162.159.198.1", "162.159.198.2"];
+
+/// Global Google Frontend Anycast IPv4s that serve `oauth2.googleapis.com`, `www.googleapis.com`,
+/// `jetski-webchannel.googleapis.com`, and `speech.googleapis.com` directly over WARP MASQUE
+/// without needing `usque`'s local UDP:53 resolver (which fails with HTTP 503 on UDP:53-blocked / IPv6 networks).
+const GOOGLE_FRONTEND_IPV4S: &[Ipv4Addr] = &[
+    Ipv4Addr::new(142, 250, 74, 10),
+    Ipv4Addr::new(142, 250, 185, 10),
+    Ipv4Addr::new(172, 217, 16, 10),
+];
+const WARP_DNS_CACHE_TTL: Duration = Duration::from_secs(600);
 
 /// Foreign SNI-proxy egress pool used behind WARP MASQUE (and direct+ClientHello-split fallback).
 /// Behind WARP MASQUE, RU ISP DPI never sees the SNI or target IP, unlocking DE/US/NL nodes cleanly!
@@ -913,6 +923,41 @@ impl WebProxyHandle {
         }
     }
 
+    /// Rotates active Antigravity & Codex node pools to the next verified node (if >= 2 nodes exist)
+    /// and resets open transparent tunnels so the very next request uses the new node.
+    /// Returns `(ag_head, ag_len, codex_head, codex_len, rotated)`.
+    pub fn rotate_pools(&self) -> (Option<RouteTarget>, usize, Option<RouteTarget>, usize, bool) {
+        let mut rotated = false;
+        let (ag_head, ag_len) = if let Ok(mut g) = self.ag_pool.write() {
+            if rotate_pool_vec(&mut g) {
+                rotated = true;
+            }
+            let head = g.first().copied();
+            let len = g.len();
+            drop(g);
+            if let Some(first) = head {
+                if let Ok(mut r) = self.routes.write() {
+                    r.antigravity = Some(first);
+                }
+            }
+            (head, len)
+        } else {
+            (None, 0)
+        };
+        let (codex_head, codex_len) = if let Ok(mut g) = self.codex_pool.write() {
+            if rotate_pool_vec(&mut g) {
+                rotated = true;
+            }
+            (g.first().copied(), g.len())
+        } else {
+            (None, 0)
+        };
+        if rotated {
+            self.reset_ag_tunnels();
+        }
+        (ag_head, ag_len, codex_head, codex_len, rotated)
+    }
+
     pub fn set_custom_proxy(&self, cp: Option<CustomProxy>) {
         if let Ok(mut g) = self.custom_proxy.write() {
             *g = cp;
@@ -1172,8 +1217,9 @@ fn parse_probe_override(headers: &str, secret: &str) -> Option<RouteTarget> {
 }
 
 fn is_direct_warp_google_host(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
     matches!(
-        host,
+        clean.as_str(),
         "www.googleapis.com"
             | "oauth2.googleapis.com"
             | "jetski-webchannel.googleapis.com"
@@ -1197,6 +1243,142 @@ fn is_openai_codex_host(host: &str) -> bool {
 
 async fn connect_via_warp(warp_port: u16, target_ip: Ipv4Addr, target_port: u16) -> Result<TcpStream, String> {
     connect_via_warp_host(warp_port, &target_ip.to_string(), target_port).await
+}
+
+fn warp_ipv4_cache() -> &'static StdRwLock<HashMap<String, (Vec<Ipv4Addr>, Instant)>> {
+    static CACHE: OnceLock<StdRwLock<HashMap<String, (Vec<Ipv4Addr>, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdRwLock::new(HashMap::new()))
+}
+
+fn parse_doh_json_ipv4s(body: &str) -> Vec<Ipv4Addr> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ans in answers {
+        if ans.get("type").and_then(|t| t.as_u64()) != Some(1) {
+            continue;
+        }
+        if let Some(ip) = ans
+            .get("data")
+            .and_then(|d| d.as_str())
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        {
+            if is_public_unicast_v4(ip) && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// Resolves a hostname to public IPv4 addresses via HTTPS DoH (routed over `usque` by IPv4 literal
+/// so ISP UDP:53 blocks, NRPT `127.0.0.56` loops, and IPv6 AAAA stalls never break OAuth/CDN).
+async fn resolve_public_ipv4_for_warp(host: &str, warp_port: Option<u16>) -> Vec<Ipv4Addr> {
+    let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !is_valid_hostname(&key) {
+        return Vec::new();
+    }
+    if let Ok(g) = warp_ipv4_cache().read() {
+        if let Some((ips, ts)) = g.get(&key) {
+            if ts.elapsed() < WARP_DNS_CACHE_TTL && !ips.is_empty() {
+                return ips.clone();
+            }
+        }
+    }
+
+    let mut resolved = Vec::new();
+    let urls = [
+        format!("https://1.1.1.1/dns-query?name={}&type=A", key),
+        format!("https://8.8.8.8/resolve?name={}&type=A", key),
+    ];
+
+    // Prefer DoH through WARP MASQUE (1.1.1.1 / 8.8.8.8 are raw IPv4s so usque needs zero DNS),
+    // then fall back to direct HTTPS DoH if WARP is not running or failed.
+    let mut clients: Vec<reqwest::Client> = Vec::with_capacity(2);
+    if let Some(wp) = warp_port {
+        if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{}", wp)) {
+            if let Ok(c) = reqwest::Client::builder()
+                .proxy(px)
+                .timeout(Duration::from_millis(2200))
+                .connect_timeout(Duration::from_millis(1600))
+                .build()
+            {
+                clients.push(c);
+            }
+        }
+    }
+    if let Ok(c) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(2000))
+        .connect_timeout(Duration::from_millis(1400))
+        .build()
+    {
+        clients.push(c);
+    }
+
+    'outer: for cli in &clients {
+        for url in &urls {
+            if let Ok(resp) = cli
+                .get(url)
+                .header("Accept", "application/dns-json")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        let ips = parse_doh_json_ipv4s(&body);
+                        if !ips.is_empty() {
+                            resolved = ips;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !resolved.is_empty() {
+        if let Ok(mut g) = warp_ipv4_cache().write() {
+            if g.len() > 128 {
+                g.clear();
+            }
+            g.insert(key.clone(), (resolved.clone(), Instant::now()));
+        }
+    }
+    resolved
+}
+
+/// Connects to a direct-WARP hostname (`oauth2.googleapis.com`, `www.googleapis.com`, OpenAI CDN)
+/// by resolving its public IPv4 via HTTPS DoH first and dialing `usque` by IPv4 literal.
+/// Prevents `usque l4-http-proxy` HTTP 503 errors caused by blocked local UDP:53 / Quad9 IPv6.
+async fn connect_direct_via_warp_ipv4(
+    warp_port: u16,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, String> {
+    let mut ips = resolve_public_ipv4_for_warp(host, Some(warp_port)).await;
+    if is_direct_warp_google_host(host) {
+        for &gip in GOOGLE_FRONTEND_IPV4S {
+            if !ips.contains(&gip) {
+                ips.push(gip);
+            }
+        }
+    }
+    let mut last_err = String::new();
+    for ip in ips.into_iter().take(3) {
+        match connect_via_warp(warp_port, ip, port).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = e,
+        }
+    }
+    // Final fallback: let usque resolve directly via its `-d 1.1.1.1 -d 8.8.8.8` IPv4 DNS.
+    connect_via_warp_host(warp_port, host, port)
+        .await
+        .map_err(|e| if last_err.is_empty() { e } else { last_err })
 }
 
 async fn connect_via_warp_host(warp_port: u16, target_host: &str, target_port: u16) -> Result<TcpStream, String> {
@@ -1483,11 +1665,11 @@ async fn handle_proxy_client(
         }
     }
 
-    // Fast path for non-geo-blocked OpenAI static CDN assets (`oaistatic.com`, `oaiusercontent.com`):
-    // skip the extra SNI-proxy hop and go straight via WARP MASQUE (~40ms Cloudflare CDN!).
-    if probe_override.is_none() && is_direct_warp_cdn_host(host) {
+    // Fast path for non-geo-blocked Google OAuth / WebChannel & OpenAI static CDN assets:
+    // skip the extra SNI-proxy hop and go straight via WARP MASQUE using resolved IPv4.
+    if probe_override.is_none() && (is_direct_warp_cdn_host(host) || is_direct_warp_google_host(host)) {
         if let Some(wp) = warp_port {
-            if let Ok(mut upstream) = connect_via_warp_host(wp, host, port).await {
+            if let Ok(mut upstream) = connect_direct_via_warp_ipv4(wp, host, port).await {
                 warp_fail_streak.store(0, Ordering::Relaxed);
                 let _ = upstream.set_nodelay(true);
                 enable_tcp_keepalive(&upstream);
@@ -1831,11 +2013,13 @@ async fn handle_transparent_ag_client(
     }
 
     // Path A2: Non-geo-blocked Google OAuth / WebChannel & OpenAI static CDN hosts go straight through WARP MASQUE
-    // by hostname (avoids SNI proxies that don't whitelist `www.googleapis.com` and skips extra hop for CDN assets).
-    if upstream_opt.is_none() {
-        if let (Some(wp), Some(ref sni)) = (warp_port, &sni_opt) {
-            if is_direct_warp_google_host(sni) || is_direct_warp_cdn_host(sni) {
-                match connect_via_warp_host(wp, sni, 443).await {
+    // by resolved IPv4 (avoids usque local UDP:53 503 failures AND avoids SNI proxies that drop OAuth with EOF).
+    let is_direct_google = sni_opt.as_deref().map(is_direct_warp_google_host).unwrap_or(false);
+    let is_direct_cdn = sni_opt.as_deref().map(is_direct_warp_cdn_host).unwrap_or(false);
+    if upstream_opt.is_none() && (is_direct_google || is_direct_cdn) {
+        if let Some(ref sni) = sni_opt {
+            if let Some(wp) = warp_port {
+                match connect_direct_via_warp_ipv4(wp, sni, 443).await {
                     Ok(s) => {
                         warp_fail_streak.store(0, Ordering::Relaxed);
                         upstream_opt = Some((s, false));
@@ -1845,12 +2029,34 @@ async fn handle_transparent_ag_client(
                     }
                 }
             }
+            // If WARP is unavailable (DPI-Split mode or temporary usque hiccup), NEVER fall through to
+            // unverified SNI proxies for Google OAuth (they drop `oauth2.googleapis.com` with EOF!).
+            // Connect directly to DoH-resolved IPv4 / Google Frontend Anycast IPv4 with ClientHello split.
+            if upstream_opt.is_none() && is_direct_google {
+                let mut fallback_ips = resolve_public_ipv4_for_warp(sni, None).await;
+                for &gip in GOOGLE_FRONTEND_IPV4S {
+                    if !fallback_ips.contains(&gip) {
+                        fallback_ips.push(gip);
+                    }
+                }
+                for ip in fallback_ips.into_iter().take(4) {
+                    if let Ok(Ok(s)) = tokio::time::timeout(
+                        Duration::from_millis(2800),
+                        TcpStream::connect(SocketAddr::new(IpAddr::V4(ip), 443)),
+                    )
+                    .await
+                    {
+                        upstream_opt = Some((s, true));
+                        break;
+                    }
+                }
+            }
         }
     }
 
     // Path B: Hot pool of up to 3 verified nodes with instant in-socket failover
     // (`codex_pool` for OpenAI/Codex SNI, `ag_pool` for Antigravity/Google SNI).
-    if upstream_opt.is_none() {
+    if upstream_opt.is_none() && !is_direct_google {
         let is_codex_sni = sni_opt.as_deref().map(is_openai_codex_host).unwrap_or(false);
         let candidates: Vec<RouteTarget> = if is_codex_sni {
             let mut c = codex_pool.read().ok().map(|g| g.clone()).unwrap_or_default();
@@ -2415,7 +2621,19 @@ pub async fn start_web_proxy(
                     let child_res = Command::new(&usque_exe)
                         .args(["-c"])
                         .arg(&cfg_path)
-                        .args(["l4-http-proxy", "-b", "127.0.0.1", "-p", &wp.to_string()])
+                        .args([
+                            "l4-http-proxy",
+                            "-b",
+                            "127.0.0.1",
+                            "-p",
+                            &wp.to_string(),
+                            "-d",
+                            "1.1.1.1",
+                            "-d",
+                            "8.8.8.8",
+                            "-d",
+                            "9.9.9.9",
+                        ])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -2671,6 +2889,15 @@ pub async fn start_web_proxy(
     Ok((handle, detail))
 }
 
+fn rotate_pool_vec(pool: &mut Vec<RouteTarget>) -> bool {
+    if pool.len() >= 2 {
+        pool.rotate_left(1);
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2760,5 +2987,21 @@ mod tests {
         ch.extend_from_slice(&(host.len() as u16).to_be_bytes());
         ch.extend_from_slice(host);
         assert_eq!(extract_tls_sni(&ch).as_deref(), Some("aicode.googleapis.com"));
+
+        // Pool rotation helper checks.
+        let n1 = RouteTarget { ip: Ipv4Addr::new(1, 1, 1, 1), via_warp: true };
+        let n2 = RouteTarget { ip: Ipv4Addr::new(2, 2, 2, 2), via_warp: true };
+        let n3 = RouteTarget { ip: Ipv4Addr::new(3, 3, 3, 3), via_warp: true };
+        let mut one = vec![n1];
+        assert!(!rotate_pool_vec(&mut one));
+        let mut pool = vec![n1, n2, n3];
+        assert!(rotate_pool_vec(&mut pool));
+        assert_eq!(pool, vec![n2, n3, n1]);
+        assert!(rotate_pool_vec(&mut pool));
+        assert_eq!(pool, vec![n3, n1, n2]);
+
+        // DoH JSON IPv4 parser checks (ignores CNAME/AAAA/loopback, keeps public unicast IPv4).
+        let sample_doh = r#"{"Answer":[{"type":5,"data":"googleapis.l.google.com."},{"type":28,"data":"2a00:1450:4001::a"},{"type":1,"data":"127.0.0.56"},{"type":1,"data":"142.250.74.10"},{"type":1,"data":"142.250.74.10"}]}"#;
+        assert_eq!(parse_doh_json_ipv4s(sample_doh), vec![Ipv4Addr::new(142, 250, 74, 10)]);
     }
 }

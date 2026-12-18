@@ -82,10 +82,14 @@ pub const TARGET_DOMAINS: &[&str] = &[
     ".oaiusercontent.com",
 ];
 
-/// Verified SNI proxies that reliably proxy `www.googleapis.com` & `oauth2.googleapis.com` (prevents first-launch OAuth TLS timeout!).
+/// Verified endpoints that reliably serve `www.googleapis.com` & `oauth2.googleapis.com`
+/// (Google Frontend Anycast IPv4s first + SNI fallbacks — prevents first-launch OAuth EOF / TLS timeout!).
 pub const OAUTH_SNI_FALLBACK_IPS: &[&str] = &[
-    "188.130.251.99", // tamaev-gifts.xyz (417ms)
-    "91.218.247.249", // luma.dagami.ru (990ms)
+    "142.250.74.10",  // Google Global Frontend Anycast (direct TLS 1.3 OK)
+    "142.250.185.10", // Google Global Frontend Anycast
+    "172.217.16.10",  // Google Global Frontend Anycast
+    "188.130.251.99", // tamaev-gifts.xyz
+    "91.218.247.249", // luma.dagami.ru
     "179.254.186.80", // dagami US
 ];
 
