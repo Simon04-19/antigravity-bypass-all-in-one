@@ -673,8 +673,8 @@ pub fn set_overlay_clickthrough(overlay_hwnd: isize, clickthrough: bool) {
     }
 }
 
-pub fn show_overlay_over(overlay_hwnd: isize, target: &TargetWindow) {
-    set_overlay_clickthrough(overlay_hwnd, false);
+fn show_overlay_over_inner(overlay_hwnd: isize, target: &TargetWindow, clickthrough: bool) {
+    set_overlay_clickthrough(overlay_hwnd, clickthrough);
     unsafe {
         if target.insert_after == HWND_TOP || target.insert_after == overlay_hwnd {
             // Brief TOPMOST -> NOTOPMOST pulse reliably raises above Antigravity without pinning over Alt+Tab windows!
@@ -740,6 +740,16 @@ pub fn show_overlay_over(overlay_hwnd: isize, target: &TargetWindow) {
         let _ = InvalidateRect(overlay_hwnd, std::ptr::null(), 0);
         let _ = UpdateWindow(overlay_hwnd);
     }
+}
+
+pub fn show_overlay_over(overlay_hwnd: isize, target: &TargetWindow) {
+    show_overlay_over_inner(overlay_hwnd, target, false);
+}
+
+/// Positions the frosted overlay directly over Antigravity in non-blocking click-through mode
+/// (used for live diagnostic hints without freezing or interrupting user input).
+pub fn show_overlay_over_clickthrough(overlay_hwnd: isize, target: &TargetWindow) {
+    show_overlay_over_inner(overlay_hwnd, target, true);
 }
 
 pub fn hide_overlay_hwnd(overlay_hwnd: isize) {

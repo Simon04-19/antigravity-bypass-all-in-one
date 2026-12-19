@@ -1775,6 +1775,29 @@ pub fn ensure_patches_with_paths(
     }
 }
 
+/// Fast (<1ms, metadata-only) check whether Electron/Antigravity updated in the background
+/// since the last patch so the watchdog can silently re-apply patches.
+pub fn any_binary_needs_repatch(
+    meta_cache: &HashMap<String, String>,
+    ag2_path: Option<&str>,
+    ide_path: Option<&str>,
+    cli_path: Option<&str>,
+) -> bool {
+    if meta_cache.is_empty() {
+        return false;
+    }
+    let files = find_ag_files_with_paths(ag2_path, ide_path, cli_path);
+    for bin_path in files.targets {
+        let key = normalize_cache_key(&bin_path);
+        if let Some(sig) = file_meta_sig(&bin_path) {
+            if meta_cache.get(&key) != Some(&sig) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

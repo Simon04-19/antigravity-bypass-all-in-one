@@ -1,12 +1,14 @@
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::net::UdpSocket as StdUdpSocket;
+use std::net::{SocketAddr, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::Duration;
+use winreg::{enums::*, RegKey};
 
 const SC_MANAGER_CONNECT: u32 = 0x0001;
 const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
@@ -319,6 +321,8 @@ pub struct HealthReport {
     pub ide_found: bool,
     pub network_ok: bool,
     pub gpo_nrpt_warning: bool,
+    pub zapret_warning: bool,
+    pub stale_env_proxy: Option<String>,
     pub summary: String,
     pub issues: Vec<String>,
 }
@@ -331,6 +335,8 @@ impl Default for HealthReport {
             ide_found: true,
             network_ok: true,
             gpo_nrpt_warning: false,
+            zapret_warning: false,
+            stale_env_proxy: None,
             summary: "Проверка...".into(),
             issues: Vec::new(),
         }
@@ -345,6 +351,15 @@ impl HealthReport {
         }
         if !self.port53_ok {
             issues.push("Порт 53 на 127.0.0.53–55 занят другим процессом".into());
+        }
+        if let Some(ref stale) = self.stale_env_proxy {
+            issues.push(format!(
+                "Найден чужой хвост прокси в системе ({}) — нажмите «Починить»",
+                stale
+            ));
+        }
+        if self.zapret_warning && !self.network_ok {
+            issues.push("Запущен Zapret / GoodbyeDPI (winws) — может конфликтовать с обходом".into());
         }
         if self.gpo_nrpt_warning {
             issues.push("Обнаружены GPO NRPT-политики — они могут перекрывать Smart DNS".into());
@@ -509,14 +524,85 @@ pub fn is_port53_available() -> bool {
     false
 }
 
+fn extract_dead_loopback_port(val: &str) -> Option<u16> {
+    let trimmed = val.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("socks5://"))
+        .or_else(|| trimmed.strip_prefix("socks5h://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port_s) = host_port.rsplit_once(':')?;
+    let host_low = host.trim().to_ascii_lowercase();
+    if host_low != "127.0.0.1" && host_low != "localhost" {
+        return None;
+    }
+    let port: u16 = port_s.trim().parse().ok()?;
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    if StdTcpStream::connect_timeout(&addr, Duration::from_millis(140)).is_err() {
+        Some(port)
+    } else {
+        None
+    }
+}
+
+/// Detects leftover third-party proxy env variables in `HKCU\Environment` (such as `AG_LS_PROXY`
+/// left behind by AI Unlocker, or dead localhost `HTTP_PROXY`/`HTTPS_PROXY` ports).
+pub fn detect_stale_env_proxy() -> Option<String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let env = hkcu.open_subkey("Environment").ok()?;
+    if let Ok(v) = env.get_value::<String, _>("AG_LS_PROXY") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(format!("AG_LS_PROXY={}", t));
+        }
+    }
+    for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+        if let Ok(v) = env.get_value::<String, _>(name) {
+            if let Some(dead_port) = extract_dead_loopback_port(&v) {
+                return Some(format!("{}=127.0.0.1:{}", name, dead_port));
+            }
+        }
+    }
+    None
+}
+
+/// Cleans leftover `AG_LS_PROXY` and dead localhost `HTTP_PROXY`/`HTTPS_PROXY` entries from `HKCU\Environment`.
+pub fn clear_stale_env_proxy() -> Vec<String> {
+    let mut cleaned = Vec::new();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(env) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) else {
+        return cleaned;
+    };
+    if let Ok(v) = env.get_value::<String, _>("AG_LS_PROXY") {
+        if !v.trim().is_empty() && env.delete_value("AG_LS_PROXY").is_ok() {
+            cleaned.push(format!("Удалена чужая переменная AG_LS_PROXY ({})", v.trim()));
+        }
+    }
+    for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+        if let Ok(v) = env.get_value::<String, _>(name) {
+            if let Some(dead_port) = extract_dead_loopback_port(&v) {
+                if env.delete_value(name).is_ok() {
+                    cleaned.push(format!("Удалён мёртвый локальный прокси {} (127.0.0.1:{})", name, dead_port));
+                }
+            }
+        }
+    }
+    cleaned
+}
+
 pub fn check_system_health(
     relay_active: bool,
     ide_found: bool,
     network_ok: bool,
     gpo_nrpt_warning: bool,
+    zapret_warning: bool,
 ) -> HealthReport {
     let dnscache_ok = is_dnscache_running();
     let port53_ok = if relay_active { true } else { is_port53_available() };
+    let stale_env_proxy = detect_stale_env_proxy();
 
     let mut rep = HealthReport {
         dnscache_ok,
@@ -524,6 +610,8 @@ pub fn check_system_health(
         ide_found,
         network_ok,
         gpo_nrpt_warning,
+        zapret_warning,
+        stale_env_proxy,
         summary: String::new(),
         issues: Vec::new(),
     };

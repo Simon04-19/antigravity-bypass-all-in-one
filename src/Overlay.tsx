@@ -77,9 +77,12 @@ export function Overlay() {
     };
   }, []);
 
+  const isDiag = data.phase === "diag";
+
   return (
-    <div className={`frostRoot ${data.visible ? "shown" : ""}`}>
-      <div className="frostTextWrap">
+    <div className={`frostRoot ${data.visible ? "shown" : ""} ${isDiag ? "isDiag" : ""}`}>
+      <div className={`frostTextWrap ${isDiag ? "diagCard" : ""}`}>
+        {isDiag && <div className="frostBadge">LunaPatcher</div>}
         <div className="frostTitle">{data.title}</div>
         {data.subtitle && <div className="frostSubtitle">{data.subtitle}</div>}
       </div>

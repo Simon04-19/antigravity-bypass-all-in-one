@@ -44,12 +44,17 @@ const WARP_DNS_CACHE_TTL: Duration = Duration::from_secs(600);
 /// Foreign SNI-proxy egress pool used behind WARP MASQUE (and direct+ClientHello-split fallback).
 /// Behind WARP MASQUE, RU ISP DPI never sees the SNI or target IP, unlocking DE/US/NL nodes cleanly!
 pub const PROXY_POOL_IPS: &[&str] = &[
-    "91.218.247.249",  // luma.dagami: Gemini H2 200 OK + ChatGPT + Claude + Grok + Copilot
-    "46.183.16.27",    // NL (sync.bezmezhau): Gemini 200 OK (Direct+Split & WARP) + ChatGPT
-    "144.31.159.185",  // DE (pereval): NotebookLM OK + Claude + Copilot
-    "31.58.216.201",   // NL (bezmezhau): fast ChatGPT + Claude + Grok + Copilot + NotebookLM
-    "191.217.212.117", // NL (wlrus): fast ChatGPT + Claude + Grok + Copilot + NotebookLM
-    "179.254.186.80",  // US (dagami): ChatGPT + Claude + Grok
+    "109.120.187.249", // RU-entry foreign-egress (dns.magicdns.ru): Gemini 200 OK CLEAN + NotebookLM + Stitch + Flow + Cursor + ChatGPT
+    "152.228.98.30",   // FR/EU (cf.dns-ai.ru)
+    "194.110.174.114", // EU (sync.bezmezhau.com)
+    "144.31.159.214",  // DE (free.pereval.top)
+    "143.20.64.55",    // EU (dns.bezmezhau.com)
+    "91.218.247.249",  // luma.dagami: ChatGPT + Copilot + Antigravity
+    "46.183.16.27",    // NL (sync.bezmezhau)
+    "144.31.159.185",  // DE (pereval)
+    "31.58.216.201",   // NL (bezmezhau)
+    "191.217.212.117", // NL (wlrus)
+    "179.254.186.80",  // US (dagami)
     "188.130.251.99",  // RU-entry foreign-egress backup
     "31.31.207.68",    // RU-entry foreign-egress backup
 ];
@@ -57,14 +62,19 @@ pub const PROXY_POOL_IPS: &[&str] = &[
 const GEMINI_DOMAINS: &[&str] = &[
     "gemini.google.com",
     "aistudio.google.com",
+    "stitch.google.com",
+    "flow.google.com",
+    "labs.google.com",
     "geminiweb-pa.clients6.google.com",
     "alkalimakersuite-pa.clients6.google.com",
     "alkalimakersuiteapplets.pa.googleapis.com",
+    "content-push.googleapis.com",
+    "contribution.usercontent.google.com",
 ];
 
 const NOTEBOOK_DOMAINS: &[&str] = &[
-    "notebooklm.google.com",
     "notebook.google.com",
+    "notebooklm.google.com",
     "notebooklm.google",
     "jules.google.com",
     "labs.google",
@@ -73,13 +83,21 @@ const NOTEBOOK_DOMAINS: &[&str] = &[
 ];
 
 const GENERAL_WEB_AI_DOMAINS: &[&str] = &[
-    // ChatGPT / OpenAI / Sora
+    // ChatGPT / OpenAI / Sora / Voice (DOT / LiveKit)
     "chatgpt.com",
     "openai.com",
+    "openai.org",
     "oaistatic.com",
     "oaiusercontent.com",
     "sora.com",
-    // Claude / Anthropic
+    "livekit.cloud",
+    "chatgpt.site",
+    "chatgpt-team.site",
+    // Cursor & OpenCode (OpenRouter) — intentionally no Claude Code desktop/CLI integration
+    "cursor.sh",
+    "cursor.com",
+    "openrouter.ai",
+    // Claude Web (existing Web AI card)
     "claude.ai",
     "anthropic.com",
     "claude.com",
@@ -875,7 +893,7 @@ pub struct WebProxyHandle {
     routes: Arc<StdRwLock<WebProxyRoutes>>,
     ag_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
     codex_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
-    custom_proxy: Arc<StdRwLock<Option<CustomProxy>>>,
+    custom_proxies: Arc<StdRwLock<Vec<CustomProxy>>>,
     warp_fail_streak: Arc<AtomicU32>,
     ag_via_warp: Arc<AtomicBool>,
     vpn_passthrough: Arc<AtomicBool>,
@@ -958,14 +976,36 @@ impl WebProxyHandle {
         (ag_head, ag_len, codex_head, codex_len, rotated)
     }
 
-    pub fn set_custom_proxy(&self, cp: Option<CustomProxy>) {
-        if let Ok(mut g) = self.custom_proxy.write() {
-            *g = cp;
+    pub fn set_custom_proxies(&self, list: Vec<CustomProxy>) {
+        if let Ok(mut g) = self.custom_proxies.write() {
+            *g = list;
         }
     }
 
-    pub fn custom_proxy(&self) -> Option<CustomProxy> {
-        self.custom_proxy.read().ok().and_then(|g| g.clone())
+    pub fn custom_proxies(&self) -> Vec<CustomProxy> {
+        self.custom_proxies
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Rotates personal proxy fleet left by 1 (if >= 2 proxies exist) and resets active tunnels.
+    pub fn rotate_custom_proxies(&self) -> Option<String> {
+        let next_label = if let Ok(mut g) = self.custom_proxies.write() {
+            if g.len() >= 2 {
+                g.rotate_left(1);
+                g.first().map(|p| p.display_label())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if next_label.is_some() {
+            self.reset_ag_tunnels();
+        }
+        next_label
     }
 
     pub fn warp_fail_streak(&self) -> u32 {
@@ -1026,7 +1066,7 @@ impl WebProxyHandle {
     }
 
     pub fn mode_label(&self) -> &'static str {
-        if self.custom_proxy().is_some() {
+        if !self.custom_proxies().is_empty() {
             return "Свой прокси + PAC";
         }
         let r = self.routes();
@@ -1233,12 +1273,16 @@ fn is_direct_warp_cdn_host(host: &str) -> bool {
     host_matches(&clean, "oaistatic.com") || host_matches(&clean, "oaiusercontent.com")
 }
 
-/// Geo-sensitive OpenAI / Codex hosts that benefit from a dedicated lowest-TTFB 3-node hot pool.
+/// Geo-sensitive OpenAI / Codex / Voice (LiveKit/DOT) hosts that benefit from the fastest 3-node hot pool.
 fn is_openai_codex_host(host: &str) -> bool {
     let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
     host_matches(&clean, "chatgpt.com")
         || host_matches(&clean, "openai.com")
+        || host_matches(&clean, "openai.org")
         || host_matches(&clean, "sora.com")
+        || host_matches(&clean, "livekit.cloud")
+        || host_matches(&clean, "chatgpt.site")
+        || host_matches(&clean, "chatgpt-team.site")
 }
 
 async fn connect_via_warp(warp_port: u16, target_ip: Ipv4Addr, target_port: u16) -> Result<TcpStream, String> {
@@ -1500,12 +1544,38 @@ async fn relay_with_idle_timeout(
     }
 }
 
+async fn connect_via_custom_proxy_fleet(
+    fleet: &Arc<StdRwLock<Vec<CustomProxy>>>,
+    host: &str,
+    port: u16,
+) -> Option<TcpStream> {
+    let list = fleet.read().ok().map(|g| g.clone()).unwrap_or_default();
+    if list.is_empty() {
+        return None;
+    }
+    for (idx, cp) in list.iter().enumerate() {
+        if let Ok(stream) = connect_via_custom_proxy(cp, host, port).await {
+            if idx > 0 {
+                // Auto-failover promotion: move the working proxy to index 0 so subsequent requests hit it first!
+                if let Ok(mut w) = fleet.write() {
+                    if let Some(pos) = w.iter().position(|x| x == cp) {
+                        let item = w.remove(pos);
+                        w.insert(0, item);
+                    }
+                }
+            }
+            return Some(stream);
+        }
+    }
+    None
+}
+
 async fn handle_proxy_client(
     mut client: TcpStream,
     pac_body: Arc<String>,
     routes: Arc<StdRwLock<WebProxyRoutes>>,
     codex_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
-    custom_proxy: Arc<StdRwLock<Option<CustomProxy>>>,
+    custom_proxies: Arc<StdRwLock<Vec<CustomProxy>>>,
     warp_fail_streak: Arc<AtomicU32>,
     ag_via_warp: Arc<AtomicBool>,
     vpn_passthrough: Arc<AtomicBool>,
@@ -1640,15 +1710,12 @@ async fn handle_proxy_client(
         return;
     };
 
-    // Personal custom proxy takes priority for Web-AI / Codex hosts (when no internal probe override is active).
+    // Personal custom proxy fleet takes priority for Web-AI / Codex / Cursor hosts with automatic failover;
+    // if every personal proxy is unreachable, gracefully falls through to WARP/SNI instead of returning 502.
     if probe_override.is_none() {
-        if let Some(cp) = custom_proxy.read().ok().and_then(|g| g.clone()) {
-            let Ok(mut upstream) = connect_via_custom_proxy(&cp, host, port).await else {
-                let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                    .await;
-                return;
-            };
+        if let Some(mut upstream) = connect_via_custom_proxy_fleet(&custom_proxies, host, port).await {
+            let _ = upstream.set_nodelay(true);
+            enable_tcp_keepalive(&upstream);
             if client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
@@ -1962,7 +2029,7 @@ async fn handle_transparent_ag_client(
     routes: Arc<StdRwLock<WebProxyRoutes>>,
     ag_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
     codex_pool: Arc<StdRwLock<Vec<RouteTarget>>>,
-    custom_proxy: Arc<StdRwLock<Option<CustomProxy>>>,
+    custom_proxies: Arc<StdRwLock<Vec<CustomProxy>>>,
     warp_fail_streak: Arc<AtomicU32>,
     vpn_passthrough: Arc<AtomicBool>,
     warp_port: Option<u16>,
@@ -2001,13 +2068,11 @@ async fn handle_transparent_ag_client(
         }
     }
 
-    // Path A: User-configured personal HTTP/SOCKS5 proxy (routed by extracted TLS SNI hostname).
+    // Path A: User-configured personal HTTP/SOCKS5 proxy fleet (auto-failover across all proxies, then WARP fallback).
     if upstream_opt.is_none() {
-        if let Some(cp) = custom_proxy.read().ok().and_then(|g| g.clone()) {
-            if let Some(ref sni) = sni_opt {
-                if let Ok(s) = connect_via_custom_proxy(&cp, sni, 443).await {
-                    upstream_opt = Some((s, false));
-                }
+        if let Some(ref sni) = sni_opt {
+            if let Some(s) = connect_via_custom_proxy_fleet(&custom_proxies, sni, 443).await {
+                upstream_opt = Some((s, false));
             }
         }
     }
@@ -2055,10 +2120,24 @@ async fn handle_transparent_ag_client(
     }
 
     // Path B: Hot pool of up to 3 verified nodes with instant in-socket failover
-    // (`codex_pool` for OpenAI/Codex SNI, `ag_pool` for Antigravity/Google SNI).
+    // (Gemini/NotebookLM slots -> clean `/sorry`-free node first, OpenAI/Codex -> `codex_pool`, Google AI -> `ag_pool`).
     if upstream_opt.is_none() && !is_direct_google {
+        let sni_slot = sni_opt.as_deref().and_then(classify_web_ai_host);
         let is_codex_sni = sni_opt.as_deref().map(is_openai_codex_host).unwrap_or(false);
-        let candidates: Vec<RouteTarget> = if is_codex_sni {
+        let candidates: Vec<RouteTarget> = if matches!(sni_slot, Some(DomainSlot::Gemini | DomainSlot::Notebook)) {
+            let mut c: Vec<RouteTarget> = Vec::with_capacity(4);
+            if let Some(pref) = routes.read().ok().and_then(|g| g.pick(sni_slot.unwrap())) {
+                c.push(pref);
+            }
+            if let Ok(g) = ag_pool.read() {
+                for &t in g.iter() {
+                    if !c.contains(&t) {
+                        c.push(t);
+                    }
+                }
+            }
+            c
+        } else if is_codex_sni {
             let mut c = codex_pool.read().ok().map(|g| g.clone()).unwrap_or_default();
             if c.is_empty() {
                 if let Some(w) = routes.read().ok().and_then(|g| g.pick(DomainSlot::Web)) {
@@ -2444,6 +2523,330 @@ async fn race_slot(
     winner
 }
 
+/// Dynamically resolves `gemini.google.com` across Smart DNS DoH providers to discover fresh
+/// rotated SNI proxy IPs when all static `PROXY_POOL_IPS` are temporarily rate-limited by Google `/sorry`.
+async fn discover_fresh_gemini_sni_ips(existing: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    const DISCOVERY_DOH: &[&str] = &[
+        "https://dns.magicdns.ru/dns-query",
+        "https://cf.dns-ai.ru/dns-query",
+        "https://sync.bezmezhau.com/dns-query",
+        "https://dns.bezmezhau.com/dns-query",
+        "https://free.pereval.top/dns-query",
+        "https://luma.dagami.ru/dns-query",
+    ];
+    let mut query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    for label in ["gemini", "google", "com"] {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+
+    let Ok(cli) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(2600))
+        .connect_timeout(Duration::from_millis(1600))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let mut set = JoinSet::new();
+    for &url in DISCOVERY_DOH {
+        let c = cli.clone();
+        let q = query.clone();
+        set.spawn(async move {
+            let resp = c
+                .post(url)
+                .header("Content-Type", "application/dns-message")
+                .header("Accept", "application/dns-message")
+                .body(q)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = resp.bytes().await.ok()?;
+            Some(parse_dns_a_records(&bytes))
+        });
+    }
+    let mut found: Vec<Ipv4Addr> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let next = tokio::select! {
+            r = set.join_next() => r,
+            _ = tokio::time::sleep_until(deadline) => None,
+        };
+        let Some(res) = next else { break };
+        if let Ok(Some(ips)) = res {
+            for ip in ips {
+                let o = ip.octets();
+                let is_google = matches!(
+                    (o[0], o[1]),
+                    (142, 250 | 251) | (172, 217) | (64, 233) | (74, 125) | (216, 58)
+                );
+                if is_public_unicast_v4(ip)
+                    && !is_google
+                    && !existing.contains(&ip)
+                    && !found.contains(&ip)
+                {
+                    found.push(ip);
+                }
+            }
+        }
+    }
+    set.abort_all();
+    found
+}
+
+fn parse_dns_a_records(pkt: &[u8]) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if pkt.len() < 12 {
+        return out;
+    }
+    let mut i = 12usize;
+    while i < pkt.len() && pkt[i] != 0 {
+        if (pkt[i] & 0xC0) == 0xC0 {
+            i += 2;
+            break;
+        }
+        i += pkt[i] as usize + 1;
+    }
+    if i < pkt.len() && pkt[i] == 0 {
+        i += 1;
+    }
+    i = i.saturating_add(4);
+    while i + 12 <= pkt.len() {
+        if (pkt[i] & 0xC0) == 0xC0 {
+            i += 2;
+        } else {
+            while i < pkt.len() && pkt[i] != 0 {
+                i += pkt[i] as usize + 1;
+            }
+            i += 1;
+        }
+        if i + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[i], pkt[i + 1]]);
+        let rdlen = u16::from_be_bytes([pkt[i + 8], pkt[i + 9]]) as usize;
+        i += 10;
+        if rtype == 1 && rdlen == 4 && i + 4 <= pkt.len() {
+            out.push(Ipv4Addr::new(pkt[i], pkt[i + 1], pkt[i + 2], pkt[i + 3]));
+        }
+        i = i.saturating_add(rdlen);
+    }
+    out
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CustomProxyProbeItem {
+    pub url: String,
+    pub label: String,
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub reason: String,
+}
+
+/// Splits pasted multiline/comma/semicolon/space-separated proxy lists cleanly.
+pub fn split_bulk_proxy_input(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == '\n' || c == '\r' || c == ',' || c == ';' || c.is_whitespace()) {
+        let t = part.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Probes every custom SOCKS5/HTTP proxy in parallel against Google AI geo eligibility + latency.
+/// Uses an ephemeral loopback HTTP CONNECT bridge over `connect_via_custom_proxy` so both `socks5://`
+/// (with auth) and `http://` proxies are verified end-to-end with zero extra reqwest features.
+pub async fn probe_custom_proxies(urls: Vec<String>) -> Vec<CustomProxyProbeItem> {
+    let mut set = JoinSet::new();
+    for (idx, raw_url) in urls.into_iter().enumerate() {
+        set.spawn(async move {
+            let parsed = match parse_custom_proxy(&raw_url) {
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        idx,
+                        CustomProxyProbeItem {
+                            url: raw_url,
+                            label: "invalid".into(),
+                            ok: false,
+                            latency_ms: None,
+                            reason: e,
+                        },
+                    );
+                }
+            };
+            let label = parsed.display_label();
+            // Step 1: fast TCP+proxy handshake check so connection/auth errors report clearly.
+            let pre_stream = match connect_via_custom_proxy(&parsed, "generativelanguage.googleapis.com", 443).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        idx,
+                        CustomProxyProbeItem {
+                            url: raw_url,
+                            label,
+                            ok: false,
+                            latency_ms: None,
+                            reason: e,
+                        },
+                    );
+                }
+            };
+            // Step 2: bridge the already-opened upstream tunnel to a one-shot local HTTP CONNECT port for reqwest.
+            let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)).await else {
+                return (
+                    idx,
+                    CustomProxyProbeItem {
+                        url: raw_url,
+                        label,
+                        ok: false,
+                        latency_ms: None,
+                        reason: "Local bridge bind failed".into(),
+                    },
+                );
+            };
+            let Ok(bridge_port) = listener.local_addr().map(|a| a.port()) else {
+                return (
+                    idx,
+                    CustomProxyProbeItem {
+                        url: raw_url,
+                        label,
+                        ok: false,
+                        latency_ms: None,
+                        reason: "Local bridge addr failed".into(),
+                    },
+                );
+            };
+            let bridge_task = tokio::spawn(async move {
+                let mut upstream = pre_stream;
+                if let Ok(Ok((mut cli_s, _))) =
+                    tokio::time::timeout(Duration::from_secs(6), listener.accept()).await
+                {
+                    let mut buf = [0u8; 2048];
+                    let mut filled = 0usize;
+                    while filled < buf.len() {
+                        match tokio::time::timeout(Duration::from_secs(3), cli_s.read(&mut buf[filled..])).await {
+                            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return,
+                            Ok(Ok(n)) => {
+                                filled += n;
+                                if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if cli_s
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_ok()
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            tokio::io::copy_bidirectional(&mut cli_s, &mut upstream),
+                        )
+                        .await;
+                    }
+                }
+            });
+
+            let cli_opt = reqwest::Proxy::https(format!("http://127.0.0.1:{}", bridge_port))
+                .ok()
+                .and_then(|px| {
+                    reqwest::Client::builder()
+                        .proxy(px)
+                        .http1_only()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(Duration::from_millis(4000))
+                        .timeout(Duration::from_millis(6000))
+                        .pool_max_idle_per_host(0)
+                        .build()
+                        .ok()
+                });
+            let req_start = Instant::now();
+            let res = if let Some(cli) = cli_opt {
+                match cli
+                    .get("https://generativelanguage.googleapis.com/v1beta/models?key=LUNAPATCHER_GEO_CHECK")
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let ms = req_start.elapsed().as_millis() as u64;
+                        let body = resp.text().await.unwrap_or_default();
+                        if body.contains("User location is not supported") || body.contains("FAILED_PRECONDITION") {
+                            CustomProxyProbeItem {
+                                url: raw_url,
+                                label,
+                                ok: false,
+                                latency_ms: Some(ms),
+                                reason: "RU / Geo blocked".into(),
+                            }
+                        } else if body.contains("API_KEY_INVALID") || body.contains("INVALID_ARGUMENT") {
+                            CustomProxyProbeItem {
+                                url: raw_url,
+                                label,
+                                ok: true,
+                                latency_ms: Some(ms),
+                                reason: "Google AI OK".into(),
+                            }
+                        } else {
+                            CustomProxyProbeItem {
+                                url: raw_url,
+                                label,
+                                ok: false,
+                                latency_ms: Some(ms),
+                                reason: "Unexpected response".into(),
+                            }
+                        }
+                    }
+                    Err(_) => CustomProxyProbeItem {
+                        url: raw_url,
+                        label,
+                        ok: false,
+                        latency_ms: None,
+                        reason: "HTTPS timeout / failed".into(),
+                    },
+                }
+            } else {
+                CustomProxyProbeItem {
+                    url: raw_url,
+                    label,
+                    ok: false,
+                    latency_ms: None,
+                    reason: "Client build error".into(),
+                }
+            };
+            bridge_task.abort();
+            (idx, res)
+        });
+    }
+    let mut collected: Vec<(usize, CustomProxyProbeItem)> = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            collected.push(item);
+        }
+    }
+    collected.sort_by_key(|(idx, _)| *idx);
+    collected.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Live 1-node health check for the active Gemini Web-AI route (detects `/sorry` or geo block proactively).
+pub async fn probe_gemini_route_health(
+    proxy_port: u16,
+    probe_secret: &str,
+    target: RouteTarget,
+) -> bool {
+    let sem = Arc::new(Semaphore::new(1));
+    probe_target_via_local_proxy(proxy_port, probe_secret, target, "https://gemini.google.com/app", sem)
+        .await
+        .is_some()
+}
+
 /// Probes only the requested `(need_web, need_gemini, need_notebook)` slots with bounded concurrency (max 8 in-flight)
 /// so `usque` QUIC is never flooded on startup or heal. WARP MASQUE first, direct ClientHello-split fallback.
 pub async fn probe_web_proxy_routes(
@@ -2484,7 +2887,7 @@ pub async fn probe_web_proxy_routes(
         let (g, w, n) = tokio::join!(
             async {
                 if need_gem {
-                    race_slot(proxy_port, sec.clone(), warp_cands.clone(), &["https://gemini.google.com/"], sem.clone()).await
+                    race_slot(proxy_port, sec.clone(), warp_cands.clone(), &["https://gemini.google.com/app"], sem.clone()).await
                 } else {
                     None
                 }
@@ -2529,7 +2932,7 @@ pub async fn probe_web_proxy_routes(
             },
             async {
                 if miss_g {
-                    race_slot(proxy_port, sec.clone(), direct_cands.clone(), &["https://gemini.google.com/"], sem.clone()).await
+                    race_slot(proxy_port, sec.clone(), direct_cands.clone(), &["https://gemini.google.com/app"], sem.clone()).await
                 } else {
                     None
                 }
@@ -2545,6 +2948,26 @@ pub async fn probe_web_proxy_routes(
         routes.web = routes.web.or(w);
         routes.gemini = routes.gemini.or(g);
         routes.notebook = routes.notebook.or(n);
+    }
+
+    // Stage 2.5: If Gemini is still missing (e.g. static SNI pool all hit `/sorry`), dynamically query
+    // Smart DNS DoH providers for freshly rotated SNI proxy IPs and race them immediately!
+    if need_gem && routes.gemini.is_none() {
+        let fresh_discovered = discover_fresh_gemini_sni_ips(&base_ips).await;
+        if !fresh_discovered.is_empty() {
+            let dyn_cands: Vec<RouteTarget> = fresh_discovered
+                .into_iter()
+                .map(|ip| RouteTarget { ip, via_warp: warp_available })
+                .collect();
+            routes.gemini = race_slot(
+                proxy_port,
+                sec.clone(),
+                dyn_cands,
+                &["https://gemini.google.com/app"],
+                sem.clone(),
+            )
+            .await;
+        }
     }
 
     // Stage 3: Per-slot retry of previously banned IPs so a transient strike never permanently starves a slot.
@@ -2684,7 +3107,7 @@ pub async fn start_web_proxy(
     let routes = Arc::new(StdRwLock::new(WebProxyRoutes::default()));
     let ag_pool = Arc::new(StdRwLock::new(Vec::<RouteTarget>::new()));
     let codex_pool = Arc::new(StdRwLock::new(Vec::<RouteTarget>::new()));
-    let custom_proxy = Arc::new(StdRwLock::new(None::<CustomProxy>));
+    let custom_proxies = Arc::new(StdRwLock::new(Vec::<CustomProxy>::new()));
     let warp_fail_streak = Arc::new(AtomicU32::new(0));
     let ag_via_warp = Arc::new(AtomicBool::new(false));
     let vpn_passthrough = Arc::new(AtomicBool::new(false));
@@ -2693,7 +3116,7 @@ pub async fn start_web_proxy(
     let pac_body = Arc::new(build_pac_script(proxy_port));
     let routes_task = routes.clone();
     let codex_pool_task = codex_pool.clone();
-    let cp_task = custom_proxy.clone();
+    let cp_task = custom_proxies.clone();
     let fail_task = warp_fail_streak.clone();
     let ag_flag_task = ag_via_warp.clone();
     let vpn_flag_task = vpn_passthrough.clone();
@@ -2717,7 +3140,7 @@ pub async fn start_web_proxy(
         let r_ag = routes.clone();
         let pool_ag = ag_pool.clone();
         let cpool_ag = codex_pool.clone();
-        let cp_ag = custom_proxy.clone();
+        let cp_ag = custom_proxies.clone();
         let fail_ag = warp_fail_streak.clone();
         let vpn_ag = vpn_passthrough.clone();
         let sem_ag = tunnel_sem.clone();
@@ -2824,7 +3247,7 @@ pub async fn start_web_proxy(
         routes: routes.clone(),
         ag_pool: ag_pool.clone(),
         codex_pool: codex_pool.clone(),
-        custom_proxy,
+        custom_proxies,
         warp_fail_streak,
         ag_via_warp,
         vpn_passthrough,
@@ -3003,5 +3426,10 @@ mod tests {
         // DoH JSON IPv4 parser checks (ignores CNAME/AAAA/loopback, keeps public unicast IPv4).
         let sample_doh = r#"{"Answer":[{"type":5,"data":"googleapis.l.google.com."},{"type":28,"data":"2a00:1450:4001::a"},{"type":1,"data":"127.0.0.56"},{"type":1,"data":"142.250.74.10"},{"type":1,"data":"142.250.74.10"}]}"#;
         assert_eq!(parse_doh_json_ipv4s(sample_doh), vec![Ipv4Addr::new(142, 250, 74, 10)]);
+
+        // Bulk proxy list splitter & Voice LiveKit domain check.
+        let bulk = split_bulk_proxy_input("socks5://1.1.1.1:1080\nhttp://2.2.2.2:8080, socks5://1.1.1.1:1080; http://3.3.3.3:3128");
+        assert_eq!(bulk.len(), 3);
+        assert!(is_openai_codex_host("turn.livekit.cloud"));
     }
 }

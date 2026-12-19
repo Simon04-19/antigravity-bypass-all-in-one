@@ -8,13 +8,16 @@ mod syswin;
 mod webproxy;
 
 use chrono::Local;
-use config::{load_meta_cache, save_meta_cache, set_windows_autostart, AppConfig};
+use config::{
+    configure_wsl_networking, load_meta_cache, save_meta_cache, set_windows_autostart, AppConfig,
+};
 use freeze::{
     apply_acrylic_blur, find_antigravity_window, find_window_and_suspend, hide_overlay_hwnd,
     install_panic_resume_hook, nudge_window_awake, prepare_overlay_hwnd,
     reset_all_antigravity_external_tcp, reset_external_tcp_connections,
     resume_all_antigravity_processes, set_overlay_clickthrough, show_overlay_over,
-    start_network_interface_watcher, suspend_antigravity_processes, TargetWindow, WinRect,
+    show_overlay_over_clickthrough, start_network_interface_watcher, suspend_antigravity_processes,
+    TargetWindow, WinRect,
 };
 use network::{
     benchmark_all_doh, build_doh_client, check_external_geo, clean_stale_proxy,
@@ -27,13 +30,15 @@ use network::{
 };
 use webproxy::{
     apply_system_pac, kill_orphaned_usque, parse_custom_proxy, probe_antigravity_node_health,
-    probe_antigravity_pool, probe_codex_node_health, probe_codex_pool, probe_web_proxy_routes,
-    remove_system_pac, start_web_proxy, WebProxyHandle, WebProxyRoutes,
+    probe_antigravity_pool, probe_codex_node_health, probe_codex_pool, probe_custom_proxies,
+    probe_gemini_route_health, probe_web_proxy_routes, remove_system_pac, split_bulk_proxy_input,
+    start_web_proxy, CustomProxy, CustomProxyProbeItem, WebProxyHandle, WebProxyRoutes,
 };
 use patcher::{
-    detect_running_clients, ensure_patches_with_paths, find_ag_files_with_paths,
-    find_codex_files_with_paths, is_antigravity_running, is_safe_local_user_path, kill_antigravity,
-    launch_antigravity_targets, launch_codex_targets, open_url_unelevated,
+    any_binary_needs_repatch, detect_running_clients, ensure_patches_with_paths,
+    find_ag_files_with_paths, find_codex_files_with_paths, is_antigravity_running,
+    is_safe_local_user_path, kill_antigravity, launch_antigravity_targets, launch_codex_targets,
+    open_url_unelevated,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -47,7 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use syswin::{
-    check_system_health, clear_windows_notification, detect_system_language,
+    check_system_health, clear_stale_env_proxy, clear_windows_notification, detect_system_language,
     ensure_dnscache_running, install_shutdown_hook, pick_executable_dialog, random_hex,
     resolve_effective_language, send_windows_notification, system32_exe, HealthReport, NotifyKind,
 };
@@ -147,6 +152,14 @@ pub struct UpdateInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LogDiagnostic {
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UiState {
     pub app_version: String,
     pub detected_language: String,
@@ -167,6 +180,7 @@ pub struct UiState {
     pub last_dns_error: Option<String>,
     pub last_auto_heal: Option<String>,
     pub retry_prompt: Option<String>,
+    pub log_diagnostic: Option<LogDiagnostic>,
     pub detected_ag2_path: Option<String>,
     pub detected_ide_path: Option<String>,
     pub detected_cli_path: Option<String>,
@@ -208,8 +222,13 @@ struct SharedInner {
     last_dns_retry: Option<Instant>,
     dns_retry_backoff_secs: u64,
     last_web_ai_check: Option<Instant>,
+    last_gemini_heal_check: Option<Instant>,
     last_ag_warp_check: Option<Instant>,
     last_codex_warp_check: Option<Instant>,
+    last_patch_watch_check: Option<Instant>,
+    last_diag_kind: Option<String>,
+    last_diag_overlay_at: Option<Instant>,
+    log_diagnostic_set_at: Option<Instant>,
     last_route_switch_at: Option<Instant>,
     retry_prompt_set_at: Option<Instant>,
     retry_prompt_log_total: u64,
@@ -490,6 +509,116 @@ fn fade_and_hide_overlay_async(app: AppHandle, shared: AppState) {
     });
 }
 
+fn describe_log_diagnostic(kind: &str, is_en: bool) -> Option<(String, String)> {
+    match kind {
+        "no_subscription" => Some(if is_en {
+            (
+                "Google AI plan / account restriction".into(),
+                "This Google account lacks AI Plus/Pro/Ultra or was restricted by Google TOS (not LunaPatcher)".into(),
+            )
+        } else {
+            (
+                "Нет подписки AI или ограничение аккаунта".into(),
+                "У аккаунта нет Google AI Plus/Pro/Ultra либо он ограничен Google (TOS) — не ошибка патчера".into(),
+            )
+        }),
+        "oauth_expired" => Some(if is_en {
+            (
+                "Google session expired".into(),
+                "OAuth token expired — sign out and sign in to your Google account again in Antigravity".into(),
+            )
+        } else {
+            (
+                "Сессия Google истекла".into(),
+                "Токен авторизации сброшен — выйдите и заново войдите в Google-аккаунт в Antigravity".into(),
+            )
+        }),
+        "model_unavailable" => Some(if is_en {
+            (
+                "Google model servers overloaded (503)".into(),
+                "Temporary Google backend capacity issue (not LunaPatcher) — wait a moment or switch model".into(),
+            )
+        } else {
+            (
+                "Перегрузка серверов Google (503)".into(),
+                "Временная нехватка мощностей на стороне Google (не патчер) — подождите или смените модель".into(),
+            )
+        }),
+        "context_budget" => Some(if is_en {
+            (
+                "Chat context overflow in Antigravity".into(),
+                "History exceeded summarizer budget — open a new chat (or use /compact earlier next time)".into(),
+            )
+        } else {
+            (
+                "Переполнение контекста чата".into(),
+                "История не поместилась в суммаризатор Antigravity — начните новый чат (или делайте /compact раньше)".into(),
+            )
+        }),
+        _ => None,
+    }
+}
+
+/// Shows a non-blocking, click-through frosted diagnostic overlay directly over Antigravity
+/// (matching the Freeze Overlay visual style) and auto-hides it after `duration_ms`.
+fn show_diagnostic_overlay(
+    app: &AppHandle,
+    shared: &AppState,
+    title: String,
+    subtitle: String,
+    duration_ms: u64,
+) {
+    // Never interrupt an active freeze/thaw cycle.
+    let Ok(_freeze_peek) = shared.freeze_lock.try_lock() else {
+        return;
+    };
+    drop(_freeze_peek);
+
+    let app_c = app.clone();
+    let shared_c = shared.clone();
+    tauri::async_runtime::spawn(async move {
+        let overlay_hwnd = app_c
+            .get_webview_window("overlay")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        let Some(target) = tokio::task::spawn_blocking(move || find_antigravity_window(overlay_hwnd))
+            .await
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        if shared_c.exiting.load(Ordering::SeqCst) {
+            return;
+        }
+        let gen = shared_c.overlay_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let payload = FreezeOverlayPayload {
+            seq: gen,
+            visible: true,
+            phase: "diag".into(),
+            title,
+            subtitle,
+        };
+        push_overlay_payload(&app_c, &shared_c, &payload);
+        if let Some(w) = app_c.get_webview_window("overlay") {
+            let _ = w.set_ignore_cursor_events(true);
+            if let Ok(h) = w.hwnd() {
+                let hwnd = h.0 as isize;
+                prepare_overlay_hwnd(hwnd);
+                show_overlay_over_clickthrough(hwnd, &target);
+                let _ = w.show();
+                apply_acrylic_blur(hwnd);
+                show_overlay_over_clickthrough(hwnd, &target);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(duration_ms)).await;
+        if shared_c.overlay_gen.load(Ordering::SeqCst) == gen {
+            fade_and_hide_overlay_async(app_c, shared_c);
+        }
+    });
+}
+
 async fn stop_relay_async(shared: &AppState) {
     let handle = {
         let mut g = shared.inner.lock().await;
@@ -605,28 +734,52 @@ async fn stop_web_proxy_async(app: Option<&AppHandle>, shared: &AppState) {
 }
 
 /// Ensures the WARP MASQUE + local selective proxy matches current config (Web-AI / Antigravity WARP / Codex) & VPN state.
+fn parse_custom_proxy_fleet(cfg: &AppConfig) -> Vec<CustomProxy> {
+    cfg.effective_custom_proxies()
+        .iter()
+        .filter_map(|s| parse_custom_proxy(s).ok())
+        .collect()
+}
+
+fn format_custom_proxy_mode(fleet: &[CustomProxy]) -> String {
+    match fleet.first() {
+        Some(first) if fleet.len() > 1 => {
+            format!("Свой прокси ({} · +{})", first.display_label(), fleet.len() - 1)
+        }
+        Some(first) => format!("Свой прокси ({})", first.display_label()),
+        None => "WARP MASQUE".into(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RegionCheckReport {
+    antigravity_ok: bool,
+    antigravity_detail: String,
+    gemini_ok: bool,
+    gemini_detail: String,
+    codex_ok: bool,
+    codex_detail: String,
+    country: Option<String>,
+    ip: Option<String>,
+}
+
 async fn sync_web_proxy(app: &AppHandle, shared: &AppState) {
     let _guard = shared.web_proxy_lock.lock().await;
 
-    let (web_ai_enabled, ag_wants_warp, custom_proxy_opt, vpn_known, already_running, was_vpn_pass, preferred_ip) = {
+    let (web_ai_enabled, ag_wants_warp, custom_fleet, vpn_known, already_running, was_vpn_pass, preferred_ip) = {
         let g = shared.inner.lock().await;
-        let cp = g
-            .state
-            .config
-            .custom_proxy_url
-            .as_deref()
-            .and_then(|s| parse_custom_proxy(s).ok());
+        let fleet = parse_custom_proxy_fleet(&g.state.config);
         (
             g.state.config.web_ai_enabled,
             g.state.config.ag_transport == "warp",
-            cp,
+            fleet,
             !g.last_vpn_key.is_empty(),
             g.web_proxy.is_some(),
             g.web_proxy.as_ref().is_some_and(|w| w.is_vpn_passthrough()),
             g.relay.as_ref().and_then(|r| r.primary_proxy_ip),
         )
     };
-    let proxy_needed = web_ai_enabled || ag_wants_warp || custom_proxy_opt.is_some();
+    let proxy_needed = web_ai_enabled || ag_wants_warp || !custom_fleet.is_empty();
 
     let vpn_active = vpn_known
         || tokio::task::spawn_blocking(|| detect_active_vpn().is_some())
@@ -682,7 +835,7 @@ async fn sync_web_proxy(app: &AppHandle, shared: &AppState) {
         let (port_opt, clear_pac) = {
             let mut g = shared.inner.lock().await;
             let p = g.web_proxy.as_ref().map(|w| {
-                w.set_custom_proxy(custom_proxy_opt.clone());
+                w.set_custom_proxies(custom_fleet.clone());
                 w.proxy_port
             });
             let need_clear = if g.state.config.web_ai_enabled {
@@ -727,21 +880,16 @@ async fn sync_web_proxy(app: &AppHandle, shared: &AppState) {
     let res_dir = app.path().resource_dir().ok();
     match start_web_proxy(res_dir, preferred_ip).await {
         Ok((handle, detail)) => {
-            let (still_wanted, apply_pac_now, live_cp) = if shared.exiting.load(Ordering::SeqCst) {
-                (false, false, None)
+            let (still_wanted, apply_pac_now, live_fleet) = if shared.exiting.load(Ordering::SeqCst) {
+                (false, false, Vec::new())
             } else {
                 let g = shared.inner.lock().await;
-                let cp = g
-                    .state
-                    .config
-                    .custom_proxy_url
-                    .as_deref()
-                    .and_then(|s| parse_custom_proxy(s).ok());
+                let fleet = parse_custom_proxy_fleet(&g.state.config);
                 let wanted = (g.state.config.web_ai_enabled
                     || g.state.config.ag_transport == "warp"
-                    || cp.is_some())
+                    || !fleet.is_empty())
                     && g.last_vpn_key.is_empty();
-                (wanted, g.state.config.web_ai_enabled, cp)
+                (wanted, g.state.config.web_ai_enabled, fleet)
             };
             if !still_wanted {
                 handle.stop().await;
@@ -751,7 +899,7 @@ async fn sync_web_proxy(app: &AppHandle, shared: &AppState) {
                 }
                 return;
             }
-            handle.set_custom_proxy(live_cp);
+            handle.set_custom_proxies(live_fleet);
             let port = handle.proxy_port;
             if apply_pac_now {
                 if let Err(e) = tokio::task::spawn_blocking(move || apply_system_pac(port))
@@ -839,14 +987,15 @@ fn scan_ag_logs_for_errors(
     cursor: &mut HashMap<PathBuf, u64>,
     seeded: &mut bool,
     app_started_at: SystemTime,
-) -> Option<&'static str> {
+) -> (Option<&'static str>, Option<&'static str>) {
     if !*seeded {
         seed_existing_log_cursors(cursor);
         *seeded = true;
-        return None;
+        return (None, None);
     }
 
     let mut detected: Option<&'static str> = None;
+    let mut user_diag: Option<&'static str> = None;
     let rank = |k: &str| -> u8 {
         match k {
             "proxy_53129" => 4,
@@ -856,9 +1005,23 @@ fn scan_ag_logs_for_errors(
             _ => 0,
         }
     };
+    let diag_rank = |k: &str| -> u8 {
+        match k {
+            "no_subscription" => 4,
+            "oauth_expired" => 3,
+            "context_budget" => 2,
+            "model_unavailable" => 1,
+            _ => 0,
+        }
+    };
     let mut record = |kind: &'static str| {
         if detected.map(|d| rank(kind) > rank(d)).unwrap_or(true) {
             detected = Some(kind);
+        }
+    };
+    let mut record_diag = |kind: &'static str| {
+        if user_diag.map(|d| diag_rank(kind) > diag_rank(d)).unwrap_or(true) {
+            user_diag = Some(kind);
         }
     };
 
@@ -944,12 +1107,48 @@ fn scan_ag_logs_for_errors(
                         {
                             record("ineligible");
                         }
+                        // User-facing diagnostic decoding (shown in Overview + non-blocking frosted overlay over Antigravity):
+                        if line.contains("no messages fit within the context token budget") {
+                            record_diag("context_budget");
+                        }
+                        if line.contains("No capacity available")
+                            || line.contains("Model unavailable")
+                            || (line.contains("UNAVAILABLE")
+                                && (line.contains("503") || line.contains("capacity")))
+                        {
+                            record_diag("model_unavailable");
+                        }
+                        if (line.contains("invalid_grant")
+                            || line.contains("Token has been expired or revoked")
+                            || line.contains("token has been expired or revoked")
+                            || (line.contains("UNAUTHENTICATED") && is_critical_ai_host))
+                            && !is_noise_tls
+                        {
+                            record_diag("oauth_expired");
+                        }
+                        let low_line = line.to_ascii_lowercase();
+                        if !low_line.contains("aicode")
+                            && !low_line.contains("falling back to ccpa")
+                            && !low_line.contains("user location is not supported")
+                            && (low_line.contains("no active subscription")
+                                || low_line.contains("subscription required")
+                                || low_line.contains("account has been suspended")
+                                || low_line.contains("violated our terms")
+                                || (line.contains("PERMISSION_DENIED")
+                                    && (low_line.contains("terms")
+                                        || low_line.contains("subscription")
+                                        || low_line.contains("plan")
+                                        || low_line.contains("suspended")
+                                        || low_line.contains("disabled"))))
+                        {
+                            record_diag("no_subscription");
+                        }
                     }
                 }
             }
         }
     }
-    detected
+    (detected, user_diag)
 }
 
 /// Switches DoH/VPN route. Runs TLS-verified Fast Failover in parallel, never picks HTTPS-broken proxies,
@@ -1127,21 +1326,17 @@ async fn setup_network_route(
         g.last_vpn_key.clear();
     }
 
-    let custom_proxy_cfg = {
+    let custom_fleet = {
         let g = shared.inner.lock().await;
-        g.state
-            .config
-            .custom_proxy_url
-            .as_deref()
-            .and_then(|s| parse_custom_proxy(s).ok())
+        parse_custom_proxy_fleet(&g.state.config)
     };
 
-    // Primary Antigravity transport: personal custom proxy (if set) OR WARP MASQUE (`usque.exe` + 3-node hot pool
+    // Primary Antigravity transport: personal custom proxy fleet (if set) OR WARP MASQUE (`usque.exe` + 3-node hot pool
     // behind transparent 127.0.0.56:443), with automatic fallback to Smart DNS if WARP fails.
-    if (custom_proxy_cfg.is_some() || ag_transport == "warp") && !force_benchmark {
+    if (!custom_fleet.is_empty() || ag_transport == "warp") && !force_benchmark {
         {
             let mut g = shared.inner.lock().await;
-            g.state.network_mode = if custom_proxy_cfg.is_some() {
+            g.state.network_mode = if !custom_fleet.is_empty() {
                 "Подключение своего прокси...".into()
             } else {
                 "Запуск WARP MASQUE...".into()
@@ -1173,8 +1368,8 @@ async fn setup_network_route(
         };
 
         if let Some((port, Some(ag_local_ip), secret, has_warp, cur_pool, banned_ips, force_reprobe)) = warp_ctx {
-            let (ready_mode, ready_pool) = if let Some(ref cp) = custom_proxy_cfg {
-                (Some(format!("Свой прокси ({})", cp.display_label())), Vec::new())
+            let (ready_mode, ready_pool) = if !custom_fleet.is_empty() {
+                (Some(format_custom_proxy_mode(&custom_fleet)), Vec::new())
             } else {
                 let pool = if !force_reprobe && !cur_pool.is_empty() {
                     cur_pool
@@ -1234,7 +1429,7 @@ async fn setup_network_route(
                     let old_relay = {
                         let mut g = shared.inner.lock().await;
                         if let Some(wp) = g.web_proxy.as_ref() {
-                            wp.set_custom_proxy(custom_proxy_cfg.clone());
+                            wp.set_custom_proxies(custom_fleet.clone());
                             if !ready_pool.is_empty() {
                                 wp.set_ag_pool(ready_pool.clone());
                             }
@@ -2430,10 +2625,11 @@ async fn run_startup_health_check(app: &AppHandle, shared: &AppState) {
     .await
     .unwrap_or(false);
 
-    let report =
-        tokio::task::spawn_blocking(move || check_system_health(relay_active, ide_found, net_ok, gpo_warn))
-            .await
-            .unwrap_or_default();
+    let report = tokio::task::spawn_blocking(move || {
+        check_system_health(relay_active, ide_found, net_ok, gpo_warn, zapret_running)
+    })
+    .await
+    .unwrap_or_default();
 
     let mut g = shared.inner.lock().await;
     g.state.detected_ag2_path = files.ag2_client.as_ref().map(|p| p.display().to_string());
@@ -2796,6 +2992,7 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
 
             let rep = run_ensure_patches_bg(&shared, false).await;
             if rep.patched_now {
+                let is_en = shared.is_en.load(Ordering::Relaxed);
                 let mut g = shared.inner.lock().await;
                 g.state.patch_status = rep.status;
                 for d in rep.details {
@@ -2806,6 +3003,13 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
                 if ag_any {
                     need_restart = true;
                 }
+                drop(g);
+                let (nt, nb) = if is_en {
+                    ("Antigravity updated", "Patch re-applied automatically")
+                } else {
+                    ("Antigravity обновился", "Патч автоматически переприменён")
+                };
+                notify_win(&shared, nt, nb, NotifyKind::Info);
             }
 
             let (mut cursor_snap, mut seeded, started_at, log_route_gen) = {
@@ -2818,22 +3022,70 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
                 )
             };
             let scan_res = tokio::task::spawn_blocking(move || {
-                let k = scan_ag_logs_for_errors(&mut cursor_snap, &mut seeded, started_at);
-                (k, cursor_snap, seeded)
+                let (k, d) = scan_ag_logs_for_errors(&mut cursor_snap, &mut seeded, started_at);
+                (k, d, cursor_snap, seeded)
             })
             .await;
-            let err_kind = if let Ok((k, next_cursor, next_seeded)) = scan_res {
+            let (err_kind, diag_kind) = if let Ok((k, d, next_cursor, next_seeded)) = scan_res {
                 let mut g = shared.inner.lock().await;
                 if g.route_gen == log_route_gen {
                     g.last_log_cursor = next_cursor;
                     g.log_cursor_seeded = next_seeded;
-                    k
+                    (k, d)
                 } else {
-                    None
+                    (None, None)
                 }
             } else {
-                None
+                (None, None)
             };
+
+            if let Some(dk) = diag_kind {
+                let is_en = shared.is_en.load(Ordering::Relaxed);
+                if let Some((title, subtitle)) = describe_log_diagnostic(dk, is_en) {
+                    let show_overlay_now = {
+                        let mut g = shared.inner.lock().await;
+                        let same_recent = g.last_diag_kind.as_deref() == Some(dk)
+                            && g.last_diag_overlay_at
+                                .map(|t| t.elapsed() < Duration::from_secs(45))
+                                .unwrap_or(false);
+                        let at_str = Local::now().format("%H:%M:%S").to_string();
+                        g.state.log_diagnostic = Some(LogDiagnostic {
+                            kind: dk.to_string(),
+                            title: title.clone(),
+                            subtitle: subtitle.clone(),
+                            at: at_str.clone(),
+                        });
+                        g.log_diagnostic_set_at = Some(Instant::now());
+                        if !same_recent {
+                            g.last_diag_kind = Some(dk.to_string());
+                            g.last_diag_overlay_at = Some(Instant::now());
+                            push_log(&mut g, format!("[Диагностика] {} — {}", title, subtitle));
+                        }
+                        emit_state(&app, &g.state);
+                        (!same_recent, at_str)
+                    };
+                    let (show_overlay_now, diag_at) = show_overlay_now;
+                    // Auto-clear Overview diagnostic banner after 20s so it never hangs permanently.
+                    let app_clear = app.clone();
+                    let shared_clear = shared.clone();
+                    let dk_owned = dk.to_string();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        let mut g = shared_clear.inner.lock().await;
+                        let matches = g.state.log_diagnostic.as_ref().is_some_and(|d| {
+                            d.kind == dk_owned && d.at == diag_at
+                        });
+                        if matches {
+                            g.state.log_diagnostic = None;
+                            g.log_diagnostic_set_at = None;
+                            emit_state(&app_clear, &g.state);
+                        }
+                    });
+                    if show_overlay_now && ag_any {
+                        show_diagnostic_overlay(&app, &shared, title, subtitle, 6500);
+                    }
+                }
+            }
 
             if let Some(err_kind) = err_kind {
                 match err_kind {
@@ -3202,6 +3454,125 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
                                 }
                             }
                         }
+
+                        // 4) Silent background Gemini `/sorry` auto-heal every 15 minutes (before user opens browser).
+                        let gem_heal_ctx = {
+                            let mut g = shared.inner.lock().await;
+                            let due = g.state.config.effective_custom_proxies().is_empty()
+                                && g.last_gemini_heal_check
+                                    .map(|t| t.elapsed() >= Duration::from_secs(900))
+                                    .unwrap_or(false);
+                            if due {
+                                g.last_gemini_heal_check = Some(Instant::now());
+                                g.web_proxy.as_ref().and_then(|wp| {
+                                    let r = wp.routes();
+                                    let cur_gem = r.gemini.or(r.notebook).or(r.web)?;
+                                    Some((
+                                        wp.proxy_port,
+                                        wp.probe_secret().to_string(),
+                                        wp.warp_port.is_some(),
+                                        g.relay.as_ref().and_then(|x| x.primary_proxy_ip),
+                                        cur_gem,
+                                    ))
+                                })
+                            } else {
+                                if g.last_gemini_heal_check.is_none() && g.web_proxy.is_some() {
+                                    g.last_gemini_heal_check = Some(Instant::now());
+                                }
+                                None
+                            }
+                        };
+                        if let Some((port, secret, has_warp, pref_ip, cur_gem)) = gem_heal_ctx {
+                            if has_basic_internet().await
+                                && !probe_gemini_route_health(port, &secret, cur_gem).await
+                            {
+                                let mut banned = HashSet::new();
+                                banned.insert(cur_gem.ip);
+                                let probed = probe_web_proxy_routes(
+                                    port,
+                                    &secret,
+                                    has_warp,
+                                    pref_ip,
+                                    &banned,
+                                    (false, true, false),
+                                )
+                                .await;
+                                if let Some(fresh_gem) = probed.gemini {
+                                    if fresh_gem != cur_gem {
+                                        let mut g = shared.inner.lock().await;
+                                        if let Some(wp) = g.web_proxy.as_ref() {
+                                            let mut next_r = wp.routes();
+                                            next_r.gemini = Some(fresh_gem);
+                                            wp.set_routes(next_r);
+                                            push_log(
+                                                &mut g,
+                                                format!(
+                                                    "[Веб-ИИ] Gemini: узел {} получил /sorry → тихо заменён на {}",
+                                                    cur_gem.ip, fresh_gem.ip
+                                                ),
+                                            );
+                                            emit_state(&app, &g.state);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5) Background Electron update watcher even if user turned off full Auto-Heal:
+        //    fast (<1ms) metadata check every 45s to detect Antigravity updates and re-apply patches cleanly.
+        if !auto_heal && !shared.exiting.load(Ordering::SeqCst) {
+            let patch_check_ctx = {
+                let mut g = shared.inner.lock().await;
+                let due = !g.state.running_task
+                    && !g.meta_cache.is_empty()
+                    && g.last_patch_watch_check
+                        .map(|t| t.elapsed() >= Duration::from_secs(45))
+                        .unwrap_or(true);
+                if due {
+                    g.last_patch_watch_check = Some(Instant::now());
+                    Some((
+                        g.meta_cache.clone(),
+                        g.state.config.ag2_path.clone(),
+                        g.state.config.ide_path.clone(),
+                        g.state.config.cli_path.clone(),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((cache_snap, ag2_p, ide_p, cli_p)) = patch_check_ctx {
+                let changed = tokio::task::spawn_blocking(move || {
+                    any_binary_needs_repatch(
+                        &cache_snap,
+                        ag2_p.as_deref(),
+                        ide_p.as_deref(),
+                        cli_p.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or(false);
+                if changed {
+                    let rep = run_ensure_patches_bg(&shared, false).await;
+                    if rep.patched_now {
+                        let is_en = shared.is_en.load(Ordering::Relaxed);
+                        let mut g = shared.inner.lock().await;
+                        g.state.patch_status = rep.status;
+                        push_log(&mut g, "[Автопатч] Обнаружено обновление Antigravity — патч переприменён");
+                        emit_state(&app, &g.state);
+                        drop(g);
+                        let (nt, nb) = if is_en {
+                            ("Antigravity updated", "Patch re-applied automatically")
+                        } else {
+                            ("Antigravity обновился", "Патч автоматически переприменён")
+                        };
+                        notify_win(&shared, nt, nb, NotifyKind::Info);
+                        if ag_any {
+                            need_restart = true;
+                        }
                     }
                 }
             }
@@ -3281,6 +3652,16 @@ async fn watchdog_loop(app: AppHandle, shared: AppState) {
             if clear_now {
                 g.state.retry_prompt = None;
                 g.retry_prompt_set_at = None;
+            }
+        }
+        if g.state.log_diagnostic.is_some() {
+            let expired = !ag_any
+                || g.log_diagnostic_set_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(20))
+                    .unwrap_or(true);
+            if expired {
+                g.state.log_diagnostic = None;
+                g.log_diagnostic_set_at = None;
             }
         }
         emit_state(&app, &g.state);
@@ -3875,7 +4256,8 @@ async fn repair_dns_now(app: AppHandle, shared: State<'_, AppState>) -> Result<U
         tokio::task::spawn_blocking(|| {
             let dns_svc = ensure_dnscache_running();
             remove_nrpt_rules();
-            let fixes = clean_stale_proxy();
+            let mut fixes = clean_stale_proxy();
+            fixes.extend(clear_stale_env_proxy());
             flush_dns_cache();
             let n = reset_all_antigravity_external_tcp();
             (dns_svc, fixes, n)
@@ -3938,10 +4320,33 @@ async fn rotate_node_impl(app: &AppHandle, shared: &AppState, from_tray: bool) -
     }
 
     if ag_transport == "warp" && has_custom_proxy {
+        let rotated_cp = {
+            let mut g = shared.inner.lock().await;
+            let next_lbl = g.web_proxy.as_ref().and_then(|wp| wp.rotate_custom_proxies());
+            if let Some(lbl) = next_lbl {
+                let fleet = g.web_proxy.as_ref().map(|wp| wp.custom_proxies()).unwrap_or_default();
+                let mode = format_custom_proxy_mode(&fleet);
+                g.state.network_mode = mode;
+                g.state.last_dns_error = None;
+                push_log(&mut g, format!("[Смена узла] Свой прокси → {}", lbl));
+                emit_state(app, &g.state);
+                Some(lbl)
+            } else {
+                None
+            }
+        };
+        if let Some(lbl) = rotated_cp {
+            let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+            if from_tray {
+                let title = if is_en { "Proxy switched" } else { "Прокси переключён" };
+                notify_win(shared, title, &lbl, NotifyKind::Info);
+            }
+            return Ok(shared.inner.lock().await.state.clone());
+        }
         let msg = if is_en {
-            "Personal proxy is active — clear it to rotate WARP nodes"
+            "Only 1 personal proxy is configured — add more proxies for rotation or clear it to use WARP"
         } else {
-            "Используется свой прокси — очистите поле для смены узла WARP"
+            "Указан только 1 свой прокси — добавьте резервные для смены или очистите список для WARP"
         };
         if from_tray {
             notify_win(shared, "LunaPatcher", msg, NotifyKind::Info);
@@ -4067,6 +4472,328 @@ async fn rotate_node_impl(app: &AppHandle, shared: &AppState, from_tray: bool) -
 #[tauri::command]
 async fn rotate_node_now(app: AppHandle, shared: State<'_, AppState>) -> Result<UiState, String> {
     rotate_node_impl(&app, shared.inner(), false).await
+}
+
+#[tauri::command]
+async fn add_custom_proxy(app: AppHandle, shared: State<'_, AppState>, url: String) -> Result<UiState, String> {
+    add_custom_proxies(app, shared, url).await
+}
+
+#[tauri::command]
+async fn add_custom_proxies(app: AppHandle, shared: State<'_, AppState>, raw: String) -> Result<UiState, String> {
+    let entries = split_bulk_proxy_input(&raw);
+    if entries.is_empty() {
+        return Err("Укажите прокси в формате socks5://host:port или http://host:port".into());
+    }
+    let mut valid: Vec<(String, String)> = Vec::new();
+    let mut first_err: Option<String> = None;
+    for item in entries {
+        match parse_custom_proxy(&item) {
+            Ok(parsed) => valid.push((item, parsed.display_label())),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if valid.is_empty() {
+        return Err(first_err.unwrap_or_else(|| "Неверный формат прокси".into()));
+    }
+
+    let _cfg_guard = shared.config_lock.lock().await;
+    let cfg_to_save = {
+        let mut g = shared.inner.lock().await;
+        if g.state.running_task {
+            return Err("Дождитесь завершения текущего запуска".into());
+        }
+        let mut fleet = g.state.config.effective_custom_proxies();
+        let mut added_labels: Vec<String> = Vec::new();
+        for (u, lbl) in valid {
+            if !fleet.iter().any(|x| x == &u) {
+                if fleet.len() >= 16 {
+                    break;
+                }
+                fleet.push(u);
+                added_labels.push(lbl);
+            }
+        }
+        g.state.config.custom_proxy_urls = fleet;
+        g.state.config.sync_custom_proxy_fields();
+        if added_labels.len() == 1 {
+            push_log(&mut g, format!("Добавлен свой прокси: {}", added_labels[0]));
+        } else if added_labels.len() > 1 {
+            push_log(&mut g, format!("Добавлено своих прокси: {}", added_labels.len()));
+        }
+        g.state.config.clone()
+    };
+    save_config_bg(cfg_to_save).await?;
+    drop(_cfg_guard);
+    let _ = setup_network_route(&app, shared.inner(), false, false, None, true).await;
+    let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+    Ok(shared.inner.lock().await.state.clone())
+}
+
+#[tauri::command]
+async fn probe_custom_proxies_now(
+    app: AppHandle,
+    shared: State<'_, AppState>,
+) -> Result<Vec<CustomProxyProbeItem>, String> {
+    let urls = {
+        let g = shared.inner.lock().await;
+        g.state.config.effective_custom_proxies()
+    };
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let results = probe_custom_proxies(urls).await;
+    let mut ranked: Vec<&CustomProxyProbeItem> = results.iter().filter(|r| r.ok).collect();
+    ranked.sort_by_key(|r| r.latency_ms.unwrap_or(u64::MAX));
+
+    if let Some(fastest) = ranked.first() {
+        let _cfg_guard = shared.config_lock.lock().await;
+        let cfg_to_save = {
+            let mut g = shared.inner.lock().await;
+            let mut fleet = g.state.config.effective_custom_proxies();
+            fleet.retain(|u| u != &fastest.url);
+            fleet.insert(0, fastest.url.clone());
+            g.state.config.custom_proxy_urls = fleet;
+            g.state.config.sync_custom_proxy_fields();
+            let parsed_fleet = parse_custom_proxy_fleet(&g.state.config);
+            if let Some(wp) = g.web_proxy.as_ref() {
+                wp.set_custom_proxies(parsed_fleet.clone());
+                wp.reset_ag_tunnels();
+            }
+            if g.state.config.ag_transport == "warp" && g.last_vpn_key.is_empty() {
+                g.state.network_mode = format_custom_proxy_mode(&parsed_fleet);
+            }
+            push_log(
+                &mut g,
+                format!(
+                    "[Прокси] Проверено {}/{}: лучший {} ({} мс)",
+                    ranked.len(),
+                    results.len(),
+                    fastest.label,
+                    fastest.latency_ms.unwrap_or(0)
+                ),
+            );
+            emit_state(&app, &g.state);
+            g.state.config.clone()
+        };
+        let _ = save_config_bg(cfg_to_save).await;
+        drop(_cfg_guard);
+    } else {
+        let mut g = shared.inner.lock().await;
+        push_log(
+            &mut g,
+            format!("[Прокси] Проверено 0/{} рабочих — используется резерв WARP", results.len()),
+        );
+        emit_state(&app, &g.state);
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+async fn dismiss_log_diagnostic(app: AppHandle, shared: State<'_, AppState>) -> Result<UiState, String> {
+    let mut g = shared.inner.lock().await;
+    g.state.log_diagnostic = None;
+    g.log_diagnostic_set_at = None;
+    emit_state(&app, &g.state);
+    Ok(g.state.clone())
+}
+
+#[tauri::command]
+async fn remove_custom_proxy(app: AppHandle, shared: State<'_, AppState>, url: String) -> Result<UiState, String> {
+    let _cfg_guard = shared.config_lock.lock().await;
+    let cfg_to_save = {
+        let mut g = shared.inner.lock().await;
+        if g.state.running_task {
+            return Err("Дождитесь завершения текущего запуска".into());
+        }
+        let mut fleet = g.state.config.effective_custom_proxies();
+        fleet.retain(|u| u != &url);
+        g.state.config.custom_proxy_urls = fleet;
+        g.state.config.custom_proxy_url = None;
+        g.state.config.sync_custom_proxy_fields();
+        let label = parse_custom_proxy(&url)
+            .map(|p| p.display_label())
+            .unwrap_or_else(|_| "proxy".into());
+        push_log(&mut g, format!("Удалён свой прокси: {}", label));
+        g.state.config.clone()
+    };
+    save_config_bg(cfg_to_save).await?;
+    drop(_cfg_guard);
+    let _ = setup_network_route(&app, shared.inner(), false, false, None, true).await;
+    let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+    Ok(shared.inner.lock().await.state.clone())
+}
+
+#[tauri::command]
+async fn select_custom_proxy(app: AppHandle, shared: State<'_, AppState>, url: String) -> Result<UiState, String> {
+    let parsed = parse_custom_proxy(url.trim())?;
+    let _cfg_guard = shared.config_lock.lock().await;
+    let cfg_to_save = {
+        let mut g = shared.inner.lock().await;
+        if g.state.running_task {
+            return Err("Дождитесь завершения текущего запуска".into());
+        }
+        let mut fleet = g.state.config.effective_custom_proxies();
+        fleet.retain(|u| u != url.trim());
+        fleet.insert(0, url.trim().to_string());
+        g.state.config.custom_proxy_urls = fleet;
+        g.state.config.sync_custom_proxy_fields();
+        push_log(&mut g, format!("Приоритетный свой прокси: {}", parsed.display_label()));
+        g.state.config.clone()
+    };
+    save_config_bg(cfg_to_save).await?;
+    drop(_cfg_guard);
+    let _ = setup_network_route(&app, shared.inner(), false, false, None, true).await;
+    let _ = tokio::task::spawn_blocking(reset_all_antigravity_external_tcp).await;
+    Ok(shared.inner.lock().await.state.clone())
+}
+
+#[tauri::command]
+async fn check_google_region_now(shared: State<'_, AppState>) -> Result<RegionCheckReport, String> {
+    let (proxy_port, has_custom_fleet, vpn_active) = {
+        let g = shared.inner.lock().await;
+        let port = if g.last_vpn_key.is_empty() {
+            g.web_proxy.as_ref().map(|w| w.proxy_port)
+        } else {
+            None
+        };
+        (port, !g.state.config.effective_custom_proxies().is_empty(), !g.last_vpn_key.is_empty())
+    };
+
+    let build_client = |use_proxy: bool, h1: bool| -> Option<reqwest::Client> {
+        let mut b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(4000))
+            .timeout(Duration::from_millis(6500))
+            .pool_max_idle_per_host(0);
+        if h1 {
+            b = b.http1_only();
+        }
+        if use_proxy {
+            if let Some(p) = proxy_port {
+                if let Ok(px) = reqwest::Proxy::https(format!("http://127.0.0.1:{}", p)) {
+                    b = b.proxy(px);
+                }
+            }
+        }
+        b.build().ok()
+    };
+
+    let cli_direct = build_client(false, false).ok_or_else(|| "HTTP client error".to_string())?;
+    let cli_web = build_client(proxy_port.is_some(), true).unwrap_or_else(|| cli_direct.clone());
+    let cli_trace = build_client(has_custom_fleet && proxy_port.is_some() && !vpn_active, true)
+        .unwrap_or_else(|| cli_direct.clone());
+
+    let (ag_res, gem_res, codex_res, trace_res) = tokio::join!(
+        async {
+            let started = Instant::now();
+            match cli_direct
+                .get("https://generativelanguage.googleapis.com/v1beta/models?key=LUNAPATCHER_GEO_CHECK")
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let ms = started.elapsed().as_millis();
+                    let body = resp.text().await.unwrap_or_default();
+                    if body.contains("User location is not supported") || body.contains("FAILED_PRECONDITION") {
+                        (false, "RU / Geo blocked".to_string())
+                    } else if body.contains("API_KEY_INVALID") || body.contains("INVALID_ARGUMENT") {
+                        (true, format!("OK · {} ms", ms))
+                    } else {
+                        (false, format!("Unexpected ({} ms)", ms))
+                    }
+                }
+                Err(_) => (false, "Unreachable".to_string()),
+            }
+        },
+        async {
+            let started = Instant::now();
+            match cli_web
+                .get("https://gemini.google.com/app")
+                .header(
+                    reqwest::header::USER_AGENT,
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                )
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let ms = started.elapsed().as_millis();
+                    let status = resp.status().as_u16();
+                    let loc = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = resp.text().await.unwrap_or_default();
+                    if loc.contains("/sorry/") || body.contains("/sorry/index") {
+                        (false, "Google /sorry".to_string())
+                    } else if loc.contains("location=unsupported") || body.contains("not supported in your country") {
+                        (false, "Geo blocked".to_string())
+                    } else if matches!(status, 200..=399) {
+                        (true, format!("OK · {} ms", ms))
+                    } else {
+                        (false, format!("HTTP {}", status))
+                    }
+                }
+                Err(_) => (false, "Unreachable".to_string()),
+            }
+        },
+        async {
+            let started = Instant::now();
+            match cli_direct
+                .get("https://chatgpt.com/backend-api/codex/responses")
+                .header(reqwest::header::USER_AGENT, "codex-cli")
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let ms = started.elapsed().as_millis();
+                    let code = resp.status().as_u16();
+                    if matches!(code, 200..=299 | 401 | 405) {
+                        (true, format!("OK · {} ms", ms))
+                    } else if code == 403 {
+                        (false, "403 Geo/WAF".to_string())
+                    } else {
+                        (false, format!("HTTP {}", code))
+                    }
+                }
+                Err(_) => (false, "Unreachable".to_string()),
+            }
+        },
+        async {
+            let mut country: Option<String> = None;
+            let mut ip: Option<String> = None;
+            if let Ok(resp) = cli_trace.get("https://1.1.1.1/cdn-cgi/trace").send().await {
+                if let Ok(txt) = resp.text().await {
+                    for line in txt.lines() {
+                        if let Some(v) = line.strip_prefix("loc=") {
+                            country = Some(v.trim().to_string());
+                        } else if let Some(v) = line.strip_prefix("ip=") {
+                            ip = Some(v.trim().to_string());
+                        }
+                    }
+                }
+            }
+            (country, ip)
+        }
+    );
+
+    Ok(RegionCheckReport {
+        antigravity_ok: ag_res.0,
+        antigravity_detail: ag_res.1,
+        gemini_ok: gem_res.0,
+        gemini_detail: gem_res.1,
+        codex_ok: codex_res.0,
+        codex_detail: codex_res.1,
+        country: trace_res.0,
+        ip: trace_res.1,
+    })
 }
 
 #[tauri::command]
@@ -4360,18 +5087,28 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
     if !matches!(new_cfg.language.as_str(), "auto" | "en" | "ru") {
         new_cfg.language = "auto".into();
     }
-    new_cfg.custom_proxy_url = match new_cfg.custom_proxy_url {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                parse_custom_proxy(trimmed)?;
-                Some(trimmed.to_string())
+    let mut validated_fleet: Vec<String> = Vec::new();
+    for raw in &new_cfg.custom_proxy_urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        parse_custom_proxy(trimmed)?;
+        if !validated_fleet.iter().any(|u| u == trimmed) && validated_fleet.len() < 16 {
+            validated_fleet.push(trimmed.to_string());
+        }
+    }
+    if let Some(raw) = new_cfg.custom_proxy_url.take() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            parse_custom_proxy(trimmed)?;
+            if !validated_fleet.iter().any(|u| u == trimmed) && validated_fleet.len() < 16 {
+                validated_fleet.insert(0, trimmed.to_string());
             }
         }
-        None => None,
-    };
+    }
+    new_cfg.custom_proxy_urls = validated_fleet;
+    new_cfg.sync_custom_proxy_fields();
     let clean_path = |v: Option<String>, label: &str| -> Result<Option<String>, String> {
         let Some(raw) = v else { return Ok(None) };
         let trimmed = raw.trim().trim_matches('"').trim().to_string();
@@ -4394,6 +5131,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
 
     let (
         prev_autostart,
+        prev_wsl_compat,
         prev_smart_dns,
         prev_ag_transport,
         prev_custom_proxy,
@@ -4409,9 +5147,10 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         let g = shared.inner.lock().await;
         (
             g.state.config.auto_start_windows,
+            g.state.config.wsl_compat,
             g.state.config.smart_dns_enabled,
             g.state.config.ag_transport.clone(),
-            g.state.config.custom_proxy_url.clone(),
+            g.state.config.effective_custom_proxies(),
             g.state.config.web_ai_enabled,
             g.state.config.vpn_mtu,
             g.state.config.ag2_path.clone(),
@@ -4431,6 +5170,17 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
             .map_err(|e| format!("Ошибка автозапуска: {}", e))??;
     }
 
+    let wsl_changed = new_cfg.wsl_compat != prev_wsl_compat;
+    let wsl_note = if wsl_changed {
+        let enable = new_cfg.wsl_compat;
+        let msg = tokio::task::spawn_blocking(move || configure_wsl_networking(enable))
+            .await
+            .map_err(|e| format!("Ошибка настройки WSL: {}", e))??;
+        Some(msg)
+    } else {
+        None
+    };
+
     // Merge ONLY user-editable fields into current live config inside `inner` so concurrent DoH failovers are never clobbered.
     let cfg_to_save = {
         let g = shared.inner.lock().await;
@@ -4438,7 +5188,9 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         merged.smart_dns_enabled = new_cfg.smart_dns_enabled;
         merged.ag_transport = new_cfg.ag_transport.clone();
         merged.language = new_cfg.language.clone();
+        merged.custom_proxy_urls = new_cfg.custom_proxy_urls.clone();
         merged.custom_proxy_url = new_cfg.custom_proxy_url.clone();
+        merged.sync_custom_proxy_fields();
         merged.web_ai_enabled = new_cfg.web_ai_enabled;
         merged.auto_start_windows = new_cfg.auto_start_windows;
         merged.auto_patch_and_launch = new_cfg.auto_patch_and_launch;
@@ -4448,6 +5200,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         merged.auto_heal = new_cfg.auto_heal;
         merged.freeze_on_network_change = new_cfg.freeze_on_network_change;
         merged.notifications_enabled = new_cfg.notifications_enabled;
+        merged.wsl_compat = new_cfg.wsl_compat;
         merged.ag2_path = new_cfg.ag2_path.clone();
         merged.ide_path = new_cfg.ide_path.clone();
         merged.cli_path = new_cfg.cli_path.clone();
@@ -4486,7 +5239,7 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
 
     let smart_dns_changed = cfg_to_save.smart_dns_enabled != prev_smart_dns;
     let transport_changed = cfg_to_save.ag_transport != prev_ag_transport;
-    let custom_proxy_changed = cfg_to_save.custom_proxy_url != prev_custom_proxy;
+    let custom_proxy_changed = cfg_to_save.effective_custom_proxies() != prev_custom_proxy;
     let web_ai_changed = cfg_to_save.web_ai_enabled != prev_web_ai;
     let mtu_changed = cfg_to_save.vpn_mtu != prev_mtu && cfg_to_save.auto_mtu;
     let new_mtu = cfg_to_save.vpn_mtu;
@@ -4510,7 +5263,11 @@ async fn update_config(app: AppHandle, shared: State<'_, AppState>, mut new_cfg:
         if paths_changed {
             g.state.patch_status = "Не проверено".into();
         }
-        push_log(&mut g, "Настройки сохранены");
+        if let Some(msg) = wsl_note {
+            push_log(&mut g, format!("[WSL] {}", msg));
+        } else {
+            push_log(&mut g, "Настройки сохранены");
+        }
         emit_state(&app, &g.state);
     }
     drop(_cfg_guard);
@@ -4597,9 +5354,13 @@ async fn check_web_ai_now(app: AppHandle, shared: State<'_, AppState>) -> Result
     };
 
     let results = probe_web_ai_services(proxy_port).await;
-    let gem_failed = results.iter().any(|r| r.id == "gemini" && !r.ok);
+    let gem_failed = results
+        .iter()
+        .any(|r| matches!(r.id.as_str(), "gemini" | "stitch" | "aistudio") && !r.ok);
     let nb_failed = results.iter().any(|r| r.id == "notebooklm" && !r.ok);
-    let web_failed = results.iter().any(|r| r.id != "gemini" && r.id != "notebooklm" && !r.ok);
+    let web_failed = results
+        .iter()
+        .any(|r| !matches!(r.id.as_str(), "gemini" | "stitch" | "aistudio" | "notebooklm") && !r.ok);
 
     if !gem_failed && !nb_failed && !web_failed {
         return Ok(results);
@@ -4685,7 +5446,11 @@ const ALLOWED_EXTERNAL_HOSTS: &[&str] = &[
     "chatgpt.com",
     "claude.ai",
     "gemini.google.com",
+    "aistudio.google.com",
+    "notebook.google.com",
     "notebooklm.google.com",
+    "stitch.google.com",
+    "flow.google.com",
     "grok.com",
     "copilot.microsoft.com",
     "github.com",
@@ -4807,6 +5572,7 @@ fn main() {
         last_dns_error: None,
         last_auto_heal: None,
         retry_prompt: None,
+        log_diagnostic: None,
         detected_ag2_path: None,
         detected_ide_path: None,
         detected_cli_path: None,
@@ -4853,8 +5619,13 @@ fn main() {
             last_dns_retry: None,
             dns_retry_backoff_secs: 30,
             last_web_ai_check: None,
+            last_gemini_heal_check: None,
             last_ag_warp_check: None,
             last_codex_warp_check: None,
+            last_patch_watch_check: None,
+            last_diag_kind: None,
+            last_diag_overlay_at: None,
+            log_diagnostic_set_at: None,
             last_route_switch_at: None,
             retry_prompt_set_at: None,
             retry_prompt_log_total: 0,
@@ -5166,6 +5937,10 @@ fn main() {
                                 g.state.retry_prompt = None;
                                 g.retry_prompt_set_at = None;
                             }
+                            if !ag_any && g.state.log_diagnostic.is_some() {
+                                g.state.log_diagnostic = None;
+                                g.log_diagnostic_set_at = None;
+                            }
                             emit_state(&app_proc, &g.state);
                         }
                     }
@@ -5211,6 +5986,13 @@ fn main() {
             benchmark_dns_now,
             repair_dns_now,
             rotate_node_now,
+            add_custom_proxy,
+            add_custom_proxies,
+            remove_custom_proxy,
+            select_custom_proxy,
+            probe_custom_proxies_now,
+            dismiss_log_diagnostic,
+            check_google_region_now,
             pick_ag_path,
             test_freeze_overlay,
             add_custom_dns,

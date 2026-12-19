@@ -16,6 +16,7 @@ const LEGACY_TASK_NAME: &str = "AntigravityControl";
 /// Every entry was live-verified for Antigravity/Google AI proxying + Google region eligibility.
 pub const DEFAULT_DOH_PROVIDERS: &[&str] = &[
     // Tier 1: Live-verified on RU ISP without VPN (Full AI + Google Geo OK)
+    "https://dns.magicdns.ru/dns-query",
     "https://tamaev-gifts.xyz/dns-query",
     "https://luma.dagami.ru/dns-query",
     "https://dns.bezmezhau.com/dns-query",
@@ -62,6 +63,8 @@ pub struct AppConfig {
     pub language: String, // "auto" | "en" | "ru"
     #[serde(default)]
     pub custom_proxy_url: Option<String>,
+    #[serde(default)]
+    pub custom_proxy_urls: Vec<String>,
     #[serde(default = "default_true")]
     pub web_ai_enabled: bool,
     pub best_doh_url: Option<String>,
@@ -81,6 +84,8 @@ pub struct AppConfig {
     pub freeze_on_network_change: bool,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    #[serde(default)]
+    pub wsl_compat: bool,
     // Three distinct Google Antigravity editions on Windows:
     // 1) Antigravity 2.0 (standalone desktop app)
     // 2) Antigravity IDE (VS Code-based IDE)
@@ -119,6 +124,7 @@ impl Default for AppConfig {
             ag_transport: default_ag_transport(),
             language: default_language(),
             custom_proxy_url: None,
+            custom_proxy_urls: Vec::new(),
             web_ai_enabled: true,
             best_doh_url: None,
             best_doh_bootstrap_ip: None,
@@ -132,6 +138,7 @@ impl Default for AppConfig {
             auto_heal: true,
             freeze_on_network_change: true,
             notifications_enabled: true,
+            wsl_compat: false,
             ag2_path: None,
             ide_path: None,
             cli_path: None,
@@ -155,6 +162,33 @@ impl AppConfig {
 
     pub fn has_codex_launch_target(&self) -> bool {
         self.launch_codex_desktop || self.launch_codex_cli || self.launch_codex_ide
+    }
+
+    /// Returns normalized personal proxy fleet (deduplicated, preserving priority order;
+    /// seamlessly migrates legacy single `custom_proxy_url` into the fleet).
+    pub fn effective_custom_proxies(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for u in &self.custom_proxy_urls {
+            let t = u.trim();
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        if let Some(ref single) = self.custom_proxy_url {
+            let t = single.trim();
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.insert(0, t.to_string());
+            }
+        }
+        out
+    }
+
+    /// Synchronizes `custom_proxy_urls` and legacy `custom_proxy_url` so both stay consistent.
+    pub fn sync_custom_proxy_fields(&mut self) {
+        let mut clean = self.effective_custom_proxies();
+        clean.truncate(16);
+        self.custom_proxy_url = clean.first().cloned();
+        self.custom_proxy_urls = clean;
     }
 
     pub fn app_dir() -> PathBuf {
@@ -229,6 +263,7 @@ impl AppConfig {
                 if !matches!(cfg.language.as_str(), "auto" | "en" | "ru") {
                     cfg.language = default_language();
                 }
+                cfg.sync_custom_proxy_fields();
                 return cfg;
             }
         }
@@ -342,4 +377,136 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn merge_wslconfig(existing: &str, enable: bool) -> String {
+    let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+    if !enable {
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut skip_marked = false;
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed == "# LunaPatcher WSL2" {
+                skip_marked = true;
+                continue;
+            }
+            if skip_marked
+                && (trimmed.eq_ignore_ascii_case("networkingMode=mirrored")
+                    || trimmed.eq_ignore_ascii_case("dnsTunneling=true")
+                    || trimmed.eq_ignore_ascii_case("autoProxy=true"))
+            {
+                continue;
+            }
+            skip_marked = false;
+            out.push(line);
+        }
+        return out.join("\r\n");
+    }
+
+    let wanted = [
+        ("networkingMode", "networkingMode=mirrored"),
+        ("dnsTunneling", "dnsTunneling=true"),
+        ("autoProxy", "autoProxy=true"),
+    ];
+    let mut in_wsl2 = false;
+    let mut wsl2_idx: Option<usize> = None;
+    let mut found_keys = [false; 3];
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_wsl2 = t.eq_ignore_ascii_case("[wsl2]");
+            if in_wsl2 && wsl2_idx.is_none() {
+                wsl2_idx = Some(idx);
+            }
+            continue;
+        }
+        if in_wsl2 {
+            let matched = t.split_once('=').and_then(|(k, _)| {
+                let kt = k.trim();
+                wanted
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (wk, _))| kt.eq_ignore_ascii_case(wk))
+                    .map(|(wi, (_, wline))| (wi, *wline))
+            });
+            if let Some((wi, wline)) = matched {
+                *line = wline.to_string();
+                found_keys[wi] = true;
+            }
+        }
+    }
+
+    let mut missing: Vec<String> = Vec::new();
+    for (wi, (_, wline)) in wanted.iter().enumerate() {
+        if !found_keys[wi] {
+            missing.push((*wline).to_string());
+        }
+    }
+    if !missing.is_empty() {
+        if let Some(sec_i) = wsl2_idx {
+            let mut insert_at = sec_i + 1;
+            while insert_at < lines.len() {
+                let t = lines[insert_at].trim();
+                if t.starts_with('[') && t.ends_with(']') {
+                    break;
+                }
+                insert_at += 1;
+            }
+            lines.insert(insert_at, "# LunaPatcher WSL2".to_string());
+            for (off, m) in missing.into_iter().enumerate() {
+                lines.insert(insert_at + 1 + off, m);
+            }
+        } else {
+            if !lines.is_empty() && !lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
+                lines.push(String::new());
+            }
+            lines.push("[wsl2]".to_string());
+            lines.push("# LunaPatcher WSL2".to_string());
+            lines.extend(missing);
+        }
+    }
+    let mut out = lines.join("\r\n");
+    if !out.ends_with("\r\n") {
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Safely configures `%USERPROFILE%\.wslconfig` for WSL2 mirrored networking + DNS tunneling + autoProxy
+/// so Antigravity/Codex/VS Code inside WSL share Windows NRPT & local proxy seamlessly.
+pub fn configure_wsl_networking(enable: bool) -> Result<String, String> {
+    let profile = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE не найден".to_string())?;
+    let path = PathBuf::from(profile).join(".wslconfig");
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let next = merge_wslconfig(&existing, enable);
+    if !enable && next.trim().is_empty() {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        return Ok("Настройки WSL (.wslconfig) очищены".into());
+    }
+    atomic_write_file(&path, next.as_bytes())?;
+    if enable {
+        Ok("WSL2 mirrored + DNS tunneling + autoProxy записаны в .wslconfig (выполните wsl --shutdown для применения)".into())
+    } else {
+        Ok("Параметры LunaPatcher удалены из .wslconfig".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wslconfig_merge_preserves_user_settings() {
+        let base = "[wsl2]\r\nmemory=8GB\r\nprocessors=4\r\n";
+        let enabled = merge_wslconfig(base, true);
+        assert!(enabled.contains("memory=8GB"));
+        assert!(enabled.contains("networkingMode=mirrored"));
+        assert!(enabled.contains("dnsTunneling=true"));
+        assert!(enabled.contains("autoProxy=true"));
+        let disabled = merge_wslconfig(&enabled, false);
+        assert!(disabled.contains("memory=8GB"));
+        assert!(!disabled.contains("networkingMode=mirrored"));
+    }
 }

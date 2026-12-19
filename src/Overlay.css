@@ -65,3 +65,28 @@
   color: rgba(255, 255, 255, 0.72);
   text-shadow: 0 1px 10px rgba(0, 0, 0, 0.45);
 }
+
+.frostRoot.isDiag {
+  background: rgba(8, 10, 14, 0.22);
+}
+
+.frostTextWrap.diagCard {
+  padding: 18px 26px;
+  border-radius: 12px;
+  background: rgba(14, 15, 20, 0.84);
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+  max-width: 560px;
+}
+
+.frostBadge {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #fbbf24;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.28);
+}

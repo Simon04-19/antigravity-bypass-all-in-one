@@ -56,6 +56,7 @@ interface AppConfig {
   ag_transport: "warp" | "smart_dns";
   language: LangSetting;
   custom_proxy_url: string | null;
+  custom_proxy_urls: string[];
   web_ai_enabled: boolean;
   best_doh_url: string | null;
   best_doh_bootstrap_ip: string | null;
@@ -69,6 +70,7 @@ interface AppConfig {
   auto_heal: boolean;
   freeze_on_network_change: boolean;
   notifications_enabled: boolean;
+  wsl_compat: boolean;
   ag2_path: string | null;
   ide_path: string | null;
   cli_path: string | null;
@@ -89,8 +91,21 @@ interface HealthReport {
   ide_found: boolean;
   network_ok: boolean;
   gpo_nrpt_warning: boolean;
+  zapret_warning?: boolean;
+  stale_env_proxy?: string | null;
   summary: string;
   issues: string[];
+}
+
+interface RegionCheckReport {
+  antigravity_ok: boolean;
+  antigravity_detail: string;
+  gemini_ok: boolean;
+  gemini_detail: string;
+  codex_ok: boolean;
+  codex_detail: string;
+  country: string | null;
+  ip: string | null;
 }
 
 interface DnsProbeItem {
@@ -113,11 +128,28 @@ interface WebAiProbeItem {
   detail: string;
 }
 
+interface LogDiagnostic {
+  kind: string;
+  title: string;
+  subtitle: string;
+  at: string;
+}
+
+interface CustomProxyProbeItem {
+  url: string;
+  label: string;
+  ok: boolean;
+  latency_ms: number | null;
+  reason: string;
+}
+
 const WEB_AI_SERVICES: { id: string; name: string; host: string; url: string; note: string }[] = [
   { id: "chatgpt", name: "ChatGPT", host: "chatgpt.com", url: "https://chatgpt.com/", note: "OpenAI · Sora" },
   { id: "claude", name: "Claude", host: "claude.ai", url: "https://claude.ai/", note: "Anthropic" },
-  { id: "gemini", name: "Gemini", host: "gemini.google.com", url: "https://gemini.google.com/", note: "AI Studio" },
-  { id: "notebooklm", name: "NotebookLM", host: "notebooklm.google.com", url: "https://notebooklm.google.com/", note: "Google Labs" },
+  { id: "gemini", name: "Gemini", host: "gemini.google.com", url: "https://gemini.google.com/app", note: "Google AI" },
+  { id: "aistudio", name: "Google AI Studio", host: "aistudio.google.com", url: "https://aistudio.google.com/", note: "Gemini API" },
+  { id: "notebooklm", name: "NotebookLM", host: "notebook.google.com", url: "https://notebook.google.com/", note: "Google Labs" },
+  { id: "stitch", name: "Google Stitch", host: "stitch.google.com", url: "https://stitch.google.com/", note: "UI Design" },
   { id: "grok", name: "Grok", host: "grok.com", url: "https://grok.com/", note: "xAI" },
   { id: "copilot", name: "Copilot", host: "copilot.microsoft.com", url: "https://copilot.microsoft.com/", note: "Microsoft" },
 ];
@@ -151,6 +183,7 @@ interface UiState {
   last_dns_error: string | null;
   last_auto_heal: string | null;
   retry_prompt: string | null;
+  log_diagnostic: LogDiagnostic | null;
   detected_ag2_path: string | null;
   detected_ide_path: string | null;
   detected_cli_path: string | null;
@@ -190,6 +223,7 @@ const emptyConfig: AppConfig = {
   ag_transport: "warp",
   language: "auto",
   custom_proxy_url: null,
+  custom_proxy_urls: [],
   web_ai_enabled: true,
   best_doh_url: null,
   best_doh_bootstrap_ip: null,
@@ -202,6 +236,7 @@ const emptyConfig: AppConfig = {
   auto_heal: true,
   freeze_on_network_change: true,
   notifications_enabled: true,
+  wsl_compat: false,
   ag2_path: null,
   ide_path: null,
   cli_path: null,
@@ -228,6 +263,10 @@ const emptyHealth: HealthReport = {
 
 function extractHost(url: string): string {
   return url.replace(/^https?:\/\//, "").split(/[/?#]/)[0] || url;
+}
+
+function formatProxyLabel(raw: string): string {
+  return raw.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/i, "$1***@");
 }
 
 function parseLog(raw: string) {
@@ -328,7 +367,7 @@ function App() {
   };
   const initialBrowserLang = detectBrowserLang();
   const [state, setState] = useState<UiState>({
-    app_version: "6.3.2",
+    app_version: "6.4.0",
     detected_language: initialBrowserLang,
     effective_language: initialBrowserLang,
     update_available: null,
@@ -347,6 +386,7 @@ function App() {
     last_dns_error: null,
     last_auto_heal: null,
     retry_prompt: null,
+    log_diagnostic: null,
     detected_ag2_path: null,
     detected_ide_path: null,
     detected_cli_path: null,
@@ -381,8 +421,6 @@ function App() {
   const [dnsInput, setDnsInput] = useState("");
   const [proxyDraft, setProxyDraft] = useState("");
   const [proxyError, setProxyError] = useState<string | null>(null);
-  const proxyFocusedRef = useRef(false);
-  const lastSyncedProxyRef = useRef("");
   const [pathDrafts, setPathDrafts] = useState<Record<EditionKey, string>>({
     ag2: "",
     ide: "",
@@ -400,6 +438,10 @@ function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [repairingDns, setRepairingDns] = useState(false);
   const [rotatingNode, setRotatingNode] = useState(false);
+  const [checkingRegion, setCheckingRegion] = useState(false);
+  const [regionCheck, setRegionCheck] = useState<RegionCheckReport | null>(null);
+  const [probingProxies, setProbingProxies] = useState(false);
+  const [proxyProbeResults, setProxyProbeResults] = useState<Record<string, CustomProxyProbeItem>>({});
   const [patchingNow, setPatchingNow] = useState(false);
   const [launchPending, setLaunchPending] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
@@ -437,12 +479,6 @@ function App() {
     }
 
     setState({ ...next, config: effectiveConfig });
-
-    const nextProxy = effectiveConfig.custom_proxy_url ?? "";
-    if (!proxyFocusedRef.current && nextProxy !== lastSyncedProxyRef.current) {
-      lastSyncedProxyRef.current = nextProxy;
-      setProxyDraft(nextProxy);
-    }
 
     // Only sync path drafts when the field isn't actively focused AND backend value actually changed.
     const nextPaths: Record<EditionKey, string> = {
@@ -725,23 +761,101 @@ function App() {
     patchConfig({ [pathKeyToConfigField[target]]: null } as Partial<AppConfig>);
   };
 
-  const saveCustomProxy = () => {
+  const addCustomProxy = async (rawOverride?: string) => {
     setProxyError(null);
-    const trimmed = proxyDraft.trim();
-    if (trimmed && !/^(socks5h?|http):\/\/.+:\d+$/i.test(trimmed)) {
+    const trimmed = (rawOverride ?? proxyDraft).trim();
+    if (!trimmed) return;
+    const isBulk = /[\r\n,;\s]/.test(trimmed);
+    if (!isBulk && !/^(socks5h?|http):\/\/.+:\d+$/i.test(trimmed)) {
       setProxyError(t.customProxyFormatErr);
       return;
     }
-    const nextVal = trimmed.length > 0 ? trimmed : null;
-    lastSyncedProxyRef.current = nextVal ?? "";
-    patchConfig({ custom_proxy_url: nextVal });
+    if (!isTauriEnv()) return;
+    pendingSavesRef.current += 1;
+    configQueueRef.current = configQueueRef.current.then(async () => {
+      try {
+        const next = await invoke<UiState>("add_custom_proxies", { raw: trimmed });
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        syncState(next, pendingSavesRef.current === 0);
+        setProxyDraft("");
+      } catch (e) {
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        setProxyError(String(e));
+      }
+    });
   };
 
-  const clearCustomProxy = () => {
-    setProxyError(null);
-    lastSyncedProxyRef.current = "";
-    setProxyDraft("");
-    patchConfig({ custom_proxy_url: null });
+  const probeCustomProxies = async () => {
+    if (probingProxies || !isTauriEnv()) return;
+    setProbingProxies(true);
+    try {
+      const list = await invoke<CustomProxyProbeItem[]>("probe_custom_proxies_now");
+      const map: Record<string, CustomProxyProbeItem> = {};
+      for (const item of list) {
+        map[item.url] = item;
+      }
+      setProxyProbeResults(map);
+      const next = await invoke<UiState>("get_state");
+      syncState(next);
+    } catch (e) {
+      showError(e);
+    } finally {
+      setProbingProxies(false);
+    }
+  };
+
+  const dismissLogDiagnostic = async () => {
+    setState((prev) => ({ ...prev, log_diagnostic: null }));
+    if (!isTauriEnv()) return;
+    try {
+      const next = await invoke<UiState>("dismiss_log_diagnostic");
+      syncState(next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const removeCustomProxy = async (url: string) => {
+    if (!isTauriEnv()) return;
+    pendingSavesRef.current += 1;
+    configQueueRef.current = configQueueRef.current.then(async () => {
+      try {
+        const next = await invoke<UiState>("remove_custom_proxy", { url });
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        syncState(next, pendingSavesRef.current === 0);
+      } catch (e) {
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        showError(e);
+      }
+    });
+  };
+
+  const selectCustomProxy = async (url: string) => {
+    if (!isTauriEnv()) return;
+    pendingSavesRef.current += 1;
+    configQueueRef.current = configQueueRef.current.then(async () => {
+      try {
+        const next = await invoke<UiState>("select_custom_proxy", { url });
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        syncState(next, pendingSavesRef.current === 0);
+      } catch (e) {
+        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+        showError(e);
+      }
+    });
+  };
+
+  const checkGoogleRegion = async () => {
+    if (checkingRegion || !isTauriEnv()) return;
+    setCheckingRegion(true);
+    try {
+      const rep = await invoke<RegionCheckReport>("check_google_region_now");
+      setRegionCheck(rep);
+    } catch (e) {
+      showError(e);
+    } finally {
+      setCheckingRegion(false);
+    }
   };
 
   const addDns = async () => {
@@ -837,20 +951,22 @@ function App() {
   const copyReport = async () => {
     try {
       const redactCreds = (s: string) => s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi, "$1***@");
-      const proxyLine = state.config.custom_proxy_url
+      const proxyFleet = state.config.custom_proxy_urls?.length
+        ? state.config.custom_proxy_urls.map(redactCreds).join(", ")
+        : state.config.custom_proxy_url
         ? redactCreds(state.config.custom_proxy_url)
         : "none";
       const okDnsCount = state.dns_results.filter((d) => d.ok).length;
       const lines = [
         `LunaPatcher v${state.app_version} Diagnostics`,
         `Language: ${state.config.language} (effective=${state.effective_language}, os=${state.detected_language})`,
-        `Transport: ${state.config.ag_transport} | SmartDNS=${state.config.smart_dns_enabled} | WebAI=${state.config.web_ai_enabled}`,
+        `Transport: ${state.config.ag_transport} | SmartDNS=${state.config.smart_dns_enabled} | WebAI=${state.config.web_ai_enabled} | WSL=${state.config.wsl_compat}`,
         `Network: ${state.network_mode}`,
-        `WebProxy: ${state.web_proxy_mode ?? "off"} | ActiveDNS: ${state.active_dns ?? "none"} | CustomProxy: ${proxyLine}`,
-        `DNS pool: ${okDnsCount}/${state.dns_results.length} ok | LastDnsError: ${state.last_dns_error ?? "none"}`,
+        `WebProxy: ${state.web_proxy_mode ?? "off"} | ActiveDNS: ${state.active_dns ?? "none"} | CustomProxy: ${proxyFleet}`,
+        `DNS pool: ${okDnsCount}/${state.dns_results.length} ok | LastDnsError: ${state.last_dns_error ?? "none"} | LogDiag: ${state.log_diagnostic?.kind ?? "none"}`,
         `Antigravity: running=${state.ag_running}, LS=${state.ls_running}, patches=${state.patch_status}, lastResp=${state.last_response_ms ?? "-"}ms`,
         `Codex: running=${state.codex_running}, lastResp=${state.codex_last_response_ms ?? "-"}ms`,
-        `Health: ${state.health.summary} (dnscache=${state.health.dnscache_ok}, port53=${state.health.port53_ok}, gpo_nrpt=${state.health.gpo_nrpt_warning})`,
+        `Health: ${state.health.summary} (dnscache=${state.health.dnscache_ok}, port53=${state.health.port53_ok}, gpo_nrpt=${state.health.gpo_nrpt_warning}, zapret=${Boolean(state.health.zapret_warning)}, stale_env=${state.health.stale_env_proxy ?? "none"})`,
         ...(state.health.issues.length > 0 ? [`Issues: ${state.health.issues.join(" | ")}`] : []),
         `--- Last ${Math.min(35, state.logs.length)} logs ---`,
         ...state.logs.slice(-35).map(redactCreds),
@@ -1470,7 +1586,10 @@ function App() {
                           className={`kvVal ${
                             state.health.issues.length === 0
                               ? "ok"
-                              : !state.health.dnscache_ok || !state.health.port53_ok || state.health.gpo_nrpt_warning
+                              : !state.health.dnscache_ok ||
+                                !state.health.port53_ok ||
+                                state.health.gpo_nrpt_warning ||
+                                Boolean(state.health.stale_env_proxy)
                               ? "err"
                               : "warn"
                           }`}
@@ -1491,6 +1610,39 @@ function App() {
                         <IconGlobe size={12} />
                         <span>{bt(state.last_dns_error)}</span>
                       </button>
+                    ) : state.health.stale_env_proxy ? (
+                      <button
+                        type="button"
+                        className="dnsErrLink"
+                        onClick={() => {
+                          setPage("dns");
+                          repairDns();
+                        }}
+                        title={bt(state.health.summary)}
+                      >
+                        <IconWrench size={12} />
+                        <span>{bt(state.health.summary)}</span>
+                      </button>
+                    ) : state.log_diagnostic ? (
+                      <div
+                        className="diagBanner"
+                        title={`${state.log_diagnostic.title} — ${state.log_diagnostic.subtitle} (${state.log_diagnostic.at})`}
+                      >
+                        <div className="diagBannerBody">
+                          <span className="diagBannerTitle">
+                            {state.log_diagnostic.title} · {state.log_diagnostic.at}
+                          </span>
+                          <span className="diagBannerSub">{state.log_diagnostic.subtitle}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="iconBtn"
+                          onClick={dismissLogDiagnostic}
+                          title={t.dismissTip}
+                        >
+                          <IconX size={11} />
+                        </button>
+                      </div>
                     ) : state.retry_prompt ? (
                       <div className="retryHint" title={bt(state.retry_prompt)}>
                         <IconSparkles size={12} />
@@ -1808,6 +1960,17 @@ function App() {
               <div className="viewHeader">
                 <span className="viewTitle">{t.networkDns}</span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btnSecondary"
+                    style={{ height: 24, padding: "0 8px", fontSize: 10.5 }}
+                    onClick={checkGoogleRegion}
+                    disabled={checkingRegion}
+                    title={t.regionBtnTip}
+                  >
+                    <IconGlobe size={11} className={checkingRegion ? "spin" : ""} />
+                    <span>{checkingRegion ? t.checkingRegion : t.regionBtn}</span>
+                  </button>
                   <div
                     className={`modeSwitch transportSwitch ${state.config.ag_transport === "smart_dns" ? "right" : ""}`}
                     role="tablist"
@@ -1898,6 +2061,33 @@ function App() {
                 </div>
               </div>
 
+              {regionCheck && (
+                <div className="regionBar">
+                  <div className="regionChips">
+                    <span className={`regionChip ${regionCheck.antigravity_ok ? "ok" : "err"}`} title={regionCheck.antigravity_detail}>
+                      <span className={`dot ${regionCheck.antigravity_ok ? "ok" : "err"}`} />
+                      <span>Google AI: {regionCheck.antigravity_detail}</span>
+                    </span>
+                    <span className={`regionChip ${regionCheck.gemini_ok ? "ok" : "err"}`} title={regionCheck.gemini_detail}>
+                      <span className={`dot ${regionCheck.gemini_ok ? "ok" : "err"}`} />
+                      <span>Gemini: {regionCheck.gemini_detail}</span>
+                    </span>
+                    <span className={`regionChip ${regionCheck.codex_ok ? "ok" : "err"}`} title={regionCheck.codex_detail}>
+                      <span className={`dot ${regionCheck.codex_ok ? "ok" : "err"}`} />
+                      <span>Codex: {regionCheck.codex_detail}</span>
+                    </span>
+                    {regionCheck.country && (
+                      <span className="regionChip" title={regionCheck.ip ?? undefined}>
+                        <span>IP: {regionCheck.country}</span>
+                      </span>
+                    )}
+                  </div>
+                  <button type="button" className="iconBtn" onClick={() => setRegionCheck(null)}>
+                    <IconX size={11} />
+                  </button>
+                </div>
+              )}
+
               {state.last_dns_error && (
                 <div className="dnsDiagBanner" title={bt(state.last_dns_error)}>
                   {bt(state.last_dns_error)}
@@ -1911,39 +2101,30 @@ function App() {
                       className="input"
                       placeholder={t.customProxyPlaceholder}
                       value={proxyDraft}
-                      onFocus={() => {
-                        proxyFocusedRef.current = true;
-                      }}
-                      onBlur={() => {
-                        proxyFocusedRef.current = false;
-                      }}
                       onChange={(e) => {
                         setProxyDraft(e.target.value);
                         if (proxyError) setProxyError(null);
                       }}
+                      onPaste={(e) => {
+                        const text = e.clipboardData?.getData("text") ?? "";
+                        if (/[\r\n,;]/.test(text.trim())) {
+                          e.preventDefault();
+                          addCustomProxy(text);
+                        }
+                      }}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") saveCustomProxy();
+                        if (e.key === "Enter") addCustomProxy();
                       }}
                     />
                     <button
                       type="button"
                       className="btnSecondary"
-                      onClick={saveCustomProxy}
-                      style={{ height: 30, padding: "0 10px", fontSize: 11 }}
-                      title={t.applyCustomProxyTip}
+                      onClick={() => addCustomProxy()}
+                      style={{ width: 32, padding: 0 }}
+                      title={t.addProxyTip}
                     >
-                      <IconCheck size={12} />
+                      <IconPlus size={14} />
                     </button>
-                    {(proxyDraft.trim().length > 0 || Boolean(state.config.custom_proxy_url)) && (
-                      <button
-                        type="button"
-                        className="iconBtn danger"
-                        onClick={clearCustomProxy}
-                        title={t.clearCustomProxyTip}
-                      >
-                        <IconX size={12} />
-                      </button>
-                    )}
                   </div>
                   {proxyError && <div className="errLine">{bt(proxyError)}</div>}
                 </>
@@ -1971,6 +2152,75 @@ function App() {
               )}
 
               <div className="scrollArea">
+                {state.config.ag_transport === "warp" && (state.config.custom_proxy_urls?.length ?? 0) > 0 && (
+                  <>
+                    <div className="sectionHeaderRow">
+                      <div className="sectionLabel">
+                        {t.proxyFleetTitle(state.config.custom_proxy_urls.length)}
+                      </div>
+                      <button
+                        type="button"
+                        className="btnSecondary"
+                        style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                        onClick={probeCustomProxies}
+                        disabled={probingProxies}
+                        title={t.probeProxiesTip}
+                      >
+                        <IconRadar size={11} className={probingProxies ? "spin" : ""} />
+                        <span>{probingProxies ? t.probingProxies : t.probeProxiesBtn}</span>
+                      </button>
+                    </div>
+                    {state.config.custom_proxy_urls.map((u, idx) => {
+                      const isPrimary = idx === 0;
+                      const masked = formatProxyLabel(u);
+                      const probe = proxyProbeResults[u];
+                      const dotClass = probe ? (probe.ok ? "ok" : "err") : isPrimary ? "ok" : "";
+                      return (
+                        <div className={`dnsRow ${isPrimary ? "active" : ""}`} key={u}>
+                          <span className="dnsRowLeft">
+                            <span className={`dot ${dotClass}`} />
+                            <span className="dnsHost" title={masked}>
+                              {masked}
+                            </span>
+                          </span>
+                          <span className="dnsRowRight">
+                            {probe && (
+                              probe.ok && probe.latency_ms !== null ? (
+                                <span style={{ color: "var(--ok)" }}>
+                                  {probe.latency_ms} {t.msUnit}
+                                </span>
+                              ) : (
+                                <span className="dnsReason" style={{ color: "var(--err)" }} title={bt(probe.reason)}>
+                                  {bt(probe.reason)}
+                                </span>
+                              )
+                            )}
+                            {!isPrimary && (
+                              <button
+                                type="button"
+                                className="iconBtn"
+                                onClick={() => selectCustomProxy(u)}
+                                title={t.makePrimaryTip}
+                              >
+                                <IconStar size={12} filled={false} />
+                              </button>
+                            )}
+                            {isPrimary && <IconStar size={12} filled />}
+                            <button
+                              type="button"
+                              className="iconBtn danger"
+                              onClick={() => removeCustomProxy(u)}
+                              title={t.deleteBtnTip}
+                            >
+                              <IconTrash size={12} />
+                            </button>
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
+
                 {state.config.custom_doh_urls.length > 0 && (
                   <>
                     <div className="sectionLabel" style={{ marginTop: 4 }}>
@@ -2347,6 +2597,25 @@ function App() {
                   <Toggle
                     checked={state.config.notifications_enabled}
                     onChange={(v) => patchConfig({ notifications_enabled: v })}
+                  />
+                </div>
+
+                <div
+                  className="settingRow"
+                  onClick={() => patchConfig((c) => ({ wsl_compat: !c.wsl_compat }))}
+                >
+                  <div className="settingLeft">
+                    <span className="settingIcon">
+                      <IconTerminal size={14} />
+                    </span>
+                    <div className="settingCopy">
+                      <span className="settingTitle">{t.settingWslTitle}</span>
+                      <span className="settingSub">{t.settingWslSub}</span>
+                    </div>
+                  </div>
+                  <Toggle
+                    checked={state.config.wsl_compat}
+                    onChange={(v) => patchConfig({ wsl_compat: v })}
                   />
                 </div>
               </div>

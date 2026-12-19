@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LunaPatcher",
-  "version": "6.3.2",
+  "version": "6.4.0",
   "identifier": "ru.lunapatcher.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -14,10 +14,10 @@
       {
         "label": "main",
         "title": "LunaPatcher",
-        "width": 680,
-        "height": 450,
-        "minWidth": 620,
-        "minHeight": 430,
+        "width": 720,
+        "height": 490,
+        "minWidth": 660,
+        "minHeight": 476,
         "resizable": true,
         "decorations": false,
         "shadow": true,

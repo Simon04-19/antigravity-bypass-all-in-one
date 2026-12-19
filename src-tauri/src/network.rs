@@ -68,9 +68,16 @@ pub const TARGET_DOMAINS: &[&str] = &[
     "antigravity.google.com",
     "aistudio.google.com",
     "gemini.google.com",
+    "stitch.google.com",
+    "flow.google.com",
+    "notebook.google.com",
+    "notebooklm.google.com",
+    "notebooklm.google",
     "geminiweb-pa.clients6.google.com",
     "alkalimakersuite-pa.clients6.google.com",
     "alkalimakersuiteapplets.pa.googleapis.com",
+    "content-push.googleapis.com",
+    "contribution.usercontent.google.com",
     // OpenAI / Codex (transparently handles MSIX Codex Desktop & CLI even when HTTPS_PROXY is stripped)
     "chatgpt.com",
     ".chatgpt.com",
@@ -80,6 +87,22 @@ pub const TARGET_DOMAINS: &[&str] = &[
     ".oaistatic.com",
     "oaiusercontent.com",
     ".oaiusercontent.com",
+    // OpenAI / ChatGPT Voice (DOT / Realtime / LiveKit signaling & TURN-over-TLS)
+    "livekit.cloud",
+    ".livekit.cloud",
+    "chatgpt.site",
+    ".chatgpt.site",
+    "chatgpt-team.site",
+    ".chatgpt-team.site",
+    "openai.org",
+    ".openai.org",
+    // Cursor / OpenCode (OpenRouter + Cursor APIs; omits Anthropic/Claude Code per design)
+    "cursor.sh",
+    ".cursor.sh",
+    "cursor.com",
+    ".cursor.com",
+    "openrouter.ai",
+    ".openrouter.ai",
 ];
 
 /// Verified endpoints that reliably serve `www.googleapis.com` & `oauth2.googleapis.com`
@@ -101,13 +124,18 @@ pub fn active_nrpt_domains() -> &'static [&'static str] {
 /// last-resort Direct SNI fallback when ALL DoH endpoints are blocked/throttled by ISP DPI.
 /// Every candidate is verified live with Google's region-eligibility check before selection!
 pub const FALLBACK_SNI_PROXY_IPS: &[&str] = &[
-    "188.130.251.99",  // RU-entry -> foreign egress (tamaev-gifts.xyz, Full 4/4, DPI-resistant)
-    "31.58.216.201",   // NL (bezmezhau / cf.dns-ai)
+    "109.120.187.249", // RU-entry -> foreign egress (dns.magicdns.ru, Gemini 200 OK CLEAN + NotebookLM + Stitch + Flow + Cursor)
+    "152.228.98.30",   // FR/EU (cf.dns-ai.ru)
+    "194.110.174.114", // EU (sync.bezmezhau.com)
+    "144.31.159.214",  // DE (free.pereval.top)
+    "143.20.64.55",    // EU (dns.bezmezhau.com)
+    "188.130.251.99",  // RU-entry -> foreign egress (tamaev-gifts.xyz)
+    "31.58.216.201",   // NL (bezmezhau)
     "191.217.212.117", // NL (wlrus)
-    "91.218.247.249",  // RU-entry -> foreign egress (luma.dagami.ru, Full 4/4, DPI-resistant)
+    "91.218.247.249",  // RU-entry -> foreign egress (luma.dagami.ru)
     "46.183.16.27",    // NL (sync.bezmezhau)
-    "31.31.207.68",    // RU-entry -> foreign egress (d.webshiftvpn.ru, DPI-resistant)
-    "147.45.157.50",   // RU-entry -> foreign egress (dns.zapret.moe, DPI-resistant)
+    "31.31.207.68",    // RU-entry -> foreign egress (d.webshiftvpn.ru)
+    "147.45.157.50",   // RU-entry -> foreign egress (dns.zapret.moe)
     "179.254.166.174", // DE (cf-gateway)
     "179.254.186.80",  // US (dagami)
     "144.31.159.185",  // DE (pereval)
@@ -143,18 +171,39 @@ fn is_ai_proxied_domain(qname: &str) -> bool {
             | "antigravity.google.com"
             | "aistudio.google.com"
             | "gemini.google.com"
+            | "stitch.google.com"
+            | "flow.google.com"
+            | "notebook.google.com"
+            | "notebooklm.google.com"
+            | "notebooklm.google"
             | "geminiweb-pa.clients6.google.com"
             | "alkalimakersuite-pa.clients6.google.com"
             | "alkalimakersuiteapplets.pa.googleapis.com"
+            | "content-push.googleapis.com"
+            | "contribution.usercontent.google.com"
             | "chatgpt.com"
             | "openai.com"
             | "oaistatic.com"
             | "oaiusercontent.com"
+            | "livekit.cloud"
+            | "chatgpt.site"
+            | "chatgpt-team.site"
+            | "openai.org"
+            | "cursor.sh"
+            | "cursor.com"
+            | "openrouter.ai"
     ) || clean.ends_with(".antigravity.google")
         || clean.ends_with(".chatgpt.com")
         || clean.ends_with(".openai.com")
         || clean.ends_with(".oaistatic.com")
         || clean.ends_with(".oaiusercontent.com")
+        || clean.ends_with(".livekit.cloud")
+        || clean.ends_with(".chatgpt.site")
+        || clean.ends_with(".chatgpt-team.site")
+        || clean.ends_with(".openai.org")
+        || clean.ends_with(".cursor.sh")
+        || clean.ends_with(".cursor.com")
+        || clean.ends_with(".openrouter.ai")
 }
 
 /// Google OAuth / profile endpoints prone to ISP DPI TLS drops on direct Google IPs.
@@ -2603,13 +2652,15 @@ pub async fn probe_web_ai_services(proxy_port: Option<u16>) -> Vec<WebAiProbeIte
     const TARGETS: &[(&str, &str, &str, &str)] = &[
         ("chatgpt", "ChatGPT", "chatgpt.com", "https://chatgpt.com/"),
         ("claude", "Claude", "claude.ai", "https://claude.ai/"),
-        ("gemini", "Gemini", "gemini.google.com", "https://gemini.google.com/"),
+        ("gemini", "Gemini", "gemini.google.com", "https://gemini.google.com/app"),
         (
             "notebooklm",
             "NotebookLM",
-            "notebooklm.google.com",
-            "https://notebooklm.google.com/",
+            "notebook.google.com",
+            "https://notebook.google.com/",
         ),
+        ("stitch", "Google Stitch", "stitch.google.com", "https://stitch.google.com/"),
+        ("aistudio", "Google AI Studio", "aistudio.google.com", "https://aistudio.google.com/"),
         ("grok", "Grok", "grok.com", "https://grok.com/"),
         (
             "copilot",
